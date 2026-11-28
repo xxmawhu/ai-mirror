@@ -25,6 +25,7 @@
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/core/graft.hpp"
+#include "ai_mirror/core/linger.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
 #include "ai_mirror/core/user_manager.hpp"
 #include "ai_mirror/core/vfs_util.hpp"
@@ -33,6 +34,7 @@
 #include "ai_mirror/utils/shell.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -284,9 +286,10 @@ int main(int argc, char *argv[]) {
 
   // Logger: stderr → journal (systemd captures it).  The AI user cannot
   // read journal directly; use 'journalctl -u am-mount-watch.service' as
-  // root/main user.
+  // root/main user.  --verbose raises the level to debug so per-path drift
+  // details (logged at debug) are visible without keeping them at warn.
   auto logger = utils::get_logger();
-  logger->set_level(spdlog::level::info);
+  logger->set_level(verbose ? spdlog::level::debug : spdlog::level::info);
 
   // Must be root for mount operations
   if (geteuid() != 0) {
@@ -378,6 +381,19 @@ int main(int argc, char *argv[]) {
   }
   logger->info("Found {} AI user(s) via .am_status", ai_users.size());
 
+  // Per-cycle counters.  The summary line is the machine-checkable evidence
+  // used by the logind-starvation regression (issue 9fa55bf5):
+  // `linger_disable_calls=0` proves no D-Bus round-trip is made for users
+  // whose /var/lib/systemd/linger marker is absent.
+  struct CycleStats {
+    int linger_disable_calls{0};
+    int linger_disabled{0};
+    int drift_users{0};
+    std::size_t drift_missing{0};
+    std::size_t drift_mode_changed{0};
+  } stats;
+  const auto cycle_start = std::chrono::steady_clock::now();
+
   for (const auto &[username, home_dir] : ai_users) {
     if (verbose) {
       logger->info("Checking user: {} (home: {})", username, home_dir.string());
@@ -452,8 +468,8 @@ int main(int argc, char *argv[]) {
     // This replaces the default rwx for the user with read-only.
     // setfacl -m modifies the ACL; -x removes entries.
     {
-      auto acl_result =
-          utils::exec_safe({"setfacl", "-m", "u:" + username + ":r-x", "/tmp"});
+      auto acl_result = utils::exec_safe(
+          "setfacl", {"setfacl", "-m", "u:" + username + ":r-x", "/tmp"}, 5);
       if (acl_result.exit_code == 0) {
         logger->info("  user {}: /tmp/ ACL set to r-x (write blocked)",
                      username);
@@ -574,14 +590,33 @@ int main(int argc, char *argv[]) {
         // authentication; it fails in non-interactive contexts even for
         // root. pkill sends signal via kill() syscall directly.
         auto pkill_result = utils::exec_safe(
-            {"pkill", "-9", "-u", uid_str, "-f", "systemd --user"});
+            "pkill", {"pkill", "-9", "-u", uid_str, "-f", "systemd --user"}, 5);
         if (pkill_result.exit_code == 0) {
           logger->info("  user {}: killed systemd --user (UID {})", username,
                        uid_str);
         }
 
-        // Ensure linger is disabled every cycle
-        utils::exec_safe({"loginctl", "disable-linger", username});
+        // Ensure linger is disabled, but only when logind actually records a
+        // linger marker for this user.  /var/lib/systemd/linger/<user> is the
+        // authoritative state file; calling `loginctl disable-linger` for
+        // users that never lingered costs one D-Bus round-trip to login1 per
+        // user per cycle (25s each when logind is degraded, which made a full
+        // 547-user cycle take ~42min).  A short explicit timeout bounds the
+        // worst case even for genuine linger users when login1 is stuck.
+        if (core::is_linger_enabled(username)) {
+          stats.linger_disable_calls++;
+          auto linger = utils::exec_safe(
+              "loginctl", {"loginctl", "disable-linger", username}, 5);
+          if (linger.exit_code == 0) {
+            stats.linger_disabled++;
+            logger->info("  user {}: lingering disabled", username);
+          } else {
+            // [log-review] warn:降级自error——单个用户 disable-linger
+            // 失败不阻断整轮巡检
+            logger->warn("  user {}: disable-linger failed rc={}: {}", username,
+                         linger.exit_code, linger.stderr_output);
+          }
+        }
       }
     }
 
@@ -885,20 +920,20 @@ int main(int argc, char *argv[]) {
               mode_mismatch.push_back(spec.path.string());
             }
           }
-          if (!missing.empty()) {
-            logger->warn("  user {}: {} config mount(s) not in .am_status — "
-                         "run 'am update {}'",
-                         username, missing.size(), home_dir.string());
+          // Drift is aggregated into one summary line per cycle: the same
+          // users/paths repeat every cycle until 'am update' runs, so per-path
+          // warnings flooded the log (4,578,224 [warning] lines / 1.6GB).
+          // Per-user detail stays available at debug (--verbose).
+          if (!missing.empty() || !mode_mismatch.empty()) {
+            stats.drift_users++;
+            stats.drift_missing += missing.size();
+            stats.drift_mode_changed += mode_mismatch.size();
             for (const auto &m : missing) {
-              logger->warn("    missing: {}", m);
+              logger->debug("  user {}: config mount not in .am_status: {}",
+                            username, m);
             }
-          }
-          if (!mode_mismatch.empty()) {
-            logger->warn("  user {}: {} mount(s) with changed read/write "
-                         "mode — run 'am update {}'",
-                         username, mode_mismatch.size(), home_dir.string());
             for (const auto &m : mode_mismatch) {
-              logger->warn("    mode changed: {}", m);
+              logger->debug("  user {}: mount mode changed: {}", username, m);
             }
           }
         }
@@ -912,6 +947,21 @@ int main(int argc, char *argv[]) {
     continue;
   }
 
-  logger->info("am-mount-watch finished (no unmounts performed)");
+  if (stats.drift_users > 0) {
+    logger->info("mount config drift: {} user(s), {} missing mount(s), "
+                 "{} mode change(s) — run 'am update <project>' for each "
+                 "affected user (per-user paths: rerun with --verbose)",
+                 stats.drift_users, stats.drift_missing,
+                 stats.drift_mode_changed);
+  }
+
+  const double elapsed_s = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - cycle_start)
+                               .count();
+  logger->info("am-mount-watch finished (no unmounts performed): "
+               "users={} linger_disable_calls={} linger_disabled={} "
+               "elapsed={:.1f}s",
+               ai_users.size(), stats.linger_disable_calls,
+               stats.linger_disabled, elapsed_s);
   return 0;
 }

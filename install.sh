@@ -219,6 +219,52 @@ phase_system_deps() {
 	ok "系统依赖"
 }
 
+# ---- Build cache guard ----
+# release 目录迁移（如 /home/maxx/... → /mnt/beegfs_data/usr/maxx/...）后，
+# build-release 内生成的 CMakeCache/Makefile/CMakeFiles 仍记录旧绝对路径，
+# cmake 首次重配置直接报
+#   The current CMakeCache.txt directory ... is different than the directory ...
+# 且该状态不会自愈（迁移整个构建树后连续两次 configure 均失败，已用
+# .var/relocA→relocB 复现），会让 post-merge 部署永久失败（issue 32be5e19）。
+# 处理方式：配置前预检 + 配置失败按错误签名清理后重试一次。依赖源在
+# third_party/，重建构建树不引入联网依赖。
+reset_build_dir() {
+	local reason="$1"
+	# 防误删：只允许清理 ${SCRIPT_DIR}/build* 之下的目录
+	case "$BUILD_DIR" in
+	"${SCRIPT_DIR}"/build*) ;;
+	*)
+		ERROR_MSG="Refusing to reset build dir outside project: ${BUILD_DIR}"
+		return 1
+		;;
+	esac
+	_log_file "build cache reset (${reason}): ${BUILD_DIR}"
+	info "清理陈旧构建缓存（${reason}）"
+	if ! rm -rf "${BUILD_DIR}" || ! mkdir -p "${BUILD_DIR}"; then
+		ERROR_MSG="Failed to reset build dir: ${BUILD_DIR}"
+		return 1
+	fi
+	return 0
+}
+
+# 缓存记录的构建/源码绝对路径与当前不一致时返回 0（陈旧）。
+build_cache_is_stale() {
+	local cache="${BUILD_DIR}/CMakeCache.txt"
+	[[ -f "$cache" ]] || return 1
+	local recorded
+	recorded=$(grep -m1 '^CMAKE_CACHEFILE_DIR:INTERNAL=' "$cache" 2>/dev/null | cut -d= -f2-)
+	if [[ -n "$recorded" && "$recorded" != "$BUILD_DIR" ]]; then
+		_log_file "stale cache: CMAKE_CACHEFILE_DIR=${recorded} != ${BUILD_DIR}"
+		return 0
+	fi
+	recorded=$(grep -m1 '^CMAKE_HOME_DIRECTORY:INTERNAL=' "$cache" 2>/dev/null | cut -d= -f2-)
+	if [[ -n "$recorded" && "$recorded" != "$SCRIPT_DIR" ]]; then
+		_log_file "stale cache: CMAKE_HOME_DIRECTORY=${recorded} != ${SCRIPT_DIR}"
+		return 0
+	fi
+	return 1
+}
+
 # ---- Phase: Build ----
 phase_build() {
 	CURRENT_PHASE="build"
@@ -235,6 +281,13 @@ phase_build() {
 	[[ -f "$cmake_hash_file" ]] && prev_hash=$(cat "$cmake_hash_file" 2>/dev/null || echo "")
 
 	local need_configure=false
+	if build_cache_is_stale; then
+		need_configure=true
+		if ! reset_build_dir "stale CMake cache path"; then
+			fail "构建失败 (清理陈旧缓存)"
+			return 1
+		fi
+	fi
 	if [[ ! -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
 		need_configure=true
 	elif [[ ! -f "${BUILD_DIR}/Makefile" ]]; then
@@ -256,10 +309,29 @@ phase_build() {
 	_log_file "need_configure=$need_configure"
 
 	if $need_configure; then
-		if ! cmake -S "${SCRIPT_DIR}" -B "${BUILD_DIR}" \
-			-DCMAKE_CXX_COMPILER=g++ \
-			-DCMAKE_BUILD_TYPE=Release \
-			>>"$INSTALL_LOG" 2>&1; then
+		local -a configure_args=(
+			-S "${SCRIPT_DIR}"
+			-B "${BUILD_DIR}"
+			-DCMAKE_CXX_COMPILER=g++
+			-DCMAKE_BUILD_TYPE=Release
+		)
+		# 失败签名：目录迁移遗留缓存，可自动清理恢复
+		local stale_signature='is different than the directory|does not match the source'
+		local configure_ok=false
+		local log_offset
+		log_offset=$(stat -c %s "$INSTALL_LOG" 2>/dev/null || echo 0)
+		if cmake "${configure_args[@]}" >>"$INSTALL_LOG" 2>&1; then
+			configure_ok=true
+		elif tail -c "+$((log_offset + 1))" "$INSTALL_LOG" 2>/dev/null | grep -qaE "$stale_signature"; then
+			# [log-review] warn:降级自error——陈旧缓存属可自动恢复的环境漂移
+			warn "检测到目录迁移遗留的 CMake 缓存，清理后重试"
+			if reset_build_dir "stale CMake cache on configure" &&
+				cmake "${configure_args[@]}" >>"$INSTALL_LOG" 2>&1; then
+				configure_ok=true
+				_log_file "configure retry after cache reset: OK"
+			fi
+		fi
+		if ! $configure_ok; then
 			ERROR_MSG="CMake configure failed"
 			fail "构建失败 (cmake 配置)"
 			{
@@ -476,6 +548,19 @@ phase_install() {
 			sudo mkdir -p /var/log/ai-mirror
 			sudo chmod 0755 /var/log/ai-mirror
 
+			# 存量超大日志一次性截断（阈值 1GB，防重复触发）。轮转由
+			# /etc/logrotate.d/am-mount-watch 负责，此处只处理历史累积文件。
+			local mw_log="/var/log/ai-mirror/mount-watch.log"
+			if sudo test -f "$mw_log"; then
+				local mw_log_size
+				mw_log_size=$(sudo stat -c %s "$mw_log" 2>/dev/null || echo 0)
+				if [[ "$mw_log_size" =~ ^[0-9]+$ ]] && ((mw_log_size > 1073741824)); then
+					sudo truncate -s 0 "$mw_log"
+					log "已截断超大 mount-watch 日志（${mw_log_size} 字节）"
+					_log_file "truncated ${mw_log} (${mw_log_size} bytes)"
+				fi
+			fi
+
 			# 1) 创建 service 单元文件
 			local svc_file="/etc/systemd/system/am-mount-watch.service"
 			sudo tee "$svc_file" >/dev/null <<UNIT_EOF
@@ -487,6 +572,11 @@ After=local-fs.target
 [Service]
 Type=oneshot
 ExecStart=${PREFIX}/bin/${MOUNT_WATCH_NAME}
+# Bound one cycle: a full pass over ~550 AI users must finish well inside the
+# timer period.  Without a bound, a stalled logind left the oneshot
+# 'activating' for hours (TimeoutStartUSec=infinity) while the 5-minute timer
+# kept queueing start jobs.
+TimeoutStartSec=10min
 User=root
 Group=root
 StandardOutput=append:/var/log/ai-mirror/mount-watch.log
@@ -531,6 +621,30 @@ UNIT_EOF
 				warn "创建 am-mount-watch.timer 失败"
 				ERROR_MSG="systemd timer unit creation failed"
 			}
+
+			# 2b) 日志轮转：append 模式下 systemd 持有写 fd，用 copytruncate
+			# 原地截断，无需重启服务即可轮转。
+			local lr_file="/etc/logrotate.d/am-mount-watch"
+			local lr_rc=0
+			sudo tee "$lr_file" >/dev/null <<LOGROTATE_EOF || lr_rc=$?
+/var/log/ai-mirror/mount-watch.log {
+    daily
+    rotate 7
+    maxsize 200M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su root root
+}
+LOGROTATE_EOF
+			# [log-review] warn:降级自error——logrotate 配置写入失败不影响巡检功能，仅失去自动轮转
+			if [[ $lr_rc -ne 0 ]]; then
+				warn "创建 logrotate 配置失败"
+			else
+				_log_file "installed: ${lr_file}"
+			fi
 
 			# 3) 重载 daemon + 启用 timer + 启动 timer + 立即运行一次
 			if [[ $svc_rc -eq 0 && $tmr_rc -eq 0 ]]; then
@@ -1174,6 +1288,7 @@ phase_clean() {
 		sudo systemctl disable am-mount-watch.service 2>/dev/null || true
 		sudo rm -f /etc/systemd/system/am-mount-watch.service
 		sudo rm -f /etc/systemd/system/am-mount-watch.timer
+		sudo rm -f /etc/logrotate.d/am-mount-watch
 		# [P004-1] 显式检查 daemon-reload 失败，不再用 || true 掩蔽
 		if sudo systemctl daemon-reload 2>/dev/null; then
 			_log_file "systemd: daemon-reload OK (after cleanup)"

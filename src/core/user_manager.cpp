@@ -834,6 +834,13 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
     return created;
   }
 
+  // get_user_info() only reads /etc/passwd, so project_path/path_hash are
+  // empty here. Persist them explicitly: otherwise the state file stores
+  // empty values and read_state_file backfills project_path from home_dir,
+  // which hides the real project from consumers scanning .am_status.
+  info->project_path = project_path_str;
+  info->path_hash = path_hash;
+  info->home_dir = home_dir.string();
   write_state_file(home_dir, *info, main_user);
   utils::get_logger()->info("Created ai-user: {} (uid={})", username,
                             info->uid);

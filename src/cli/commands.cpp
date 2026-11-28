@@ -3,6 +3,7 @@
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/core/graft.hpp"
+#include "ai_mirror/core/linger.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
 #include "ai_mirror/core/ssh_manager.hpp"
 #include "ai_mirror/core/user_manager.hpp"
@@ -559,16 +560,24 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
                                      uid_str, pkill_result.stderr_output);
         }
 
-        // Disable linger so systemd user instance doesn't auto-start at boot
-        auto linger =
-            utils::exec_safe({"loginctl", "disable-linger", username});
-        if (linger.exit_code == 0) {
-          utils::get_logger()->info("Disabled systemd linger for '{}'",
-                                    username);
-          fixes++;
-        } else {
-          utils::get_logger()->debug("disable-linger for '{}': {}", username,
-                                     linger.stderr_output);
+        // Disable linger so systemd user instance doesn't auto-start at boot.
+        // Only call loginctl when logind records a linger marker for this
+        // user (/var/lib/systemd/linger/<user>); otherwise the D-Bus
+        // round-trip is pure overhead and stalls 25s when login1 is degraded.
+        if (core::is_linger_enabled(username)) {
+          auto linger = utils::exec_safe(
+              "loginctl", {"loginctl", "disable-linger", username}, 5);
+          if (linger.exit_code == 0) {
+            utils::get_logger()->info("Disabled systemd linger for '{}'",
+                                      username);
+            fixes++;
+          } else {
+            // [log-review] warn:降级自error——单个用户 disable-linger
+            // 失败不阻断配置流程
+            utils::get_logger()->warn(
+                "disable-linger for '{}' failed rc={}: {}", username,
+                linger.exit_code, linger.stderr_output);
+          }
         }
       }
     }

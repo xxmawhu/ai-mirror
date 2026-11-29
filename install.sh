@@ -6,7 +6,13 @@
 # Usage:
 #   bash install.sh            # full install (build + deploy, sudo used only when needed)
 #   bash install.sh --build    # build only, no sudo needed
+#   bash install.sh --deploy-only  # install shared build-release artifacts, no rebuild
+#   bash install.sh --self-check   # read-only node deployment status (no sudo)
 #   bash install.sh --clean    # remove installed files (sudo needed)
+#
+# 部署范围 = 节点级：install.sh 只写执行它的节点（/usr/local/bin、
+# /etc/systemd/system、/etc/logrotate.d）。共享 release worktree 下 git pull 只在
+# 实际拉取的节点触发 post-merge，其余节点需按节点部署（scripts/deploy-all-nodes.sh）。
 #
 # 权限策略（2026-08-30）：不再预检查 sudo 可用性（旧 require_sudo 在无权限时
 # exit 0 静默"成功"，导致生产机以为装好了实为未部署 —— neotrino 免密失效同源）。
@@ -32,6 +38,9 @@ MOUNT_WATCH_NAME="am-mount-watch"
 # ---- Error Tracking ----
 CURRENT_PHASE="init"
 ERROR_MSG=""
+# --self-check 是只读检查：FAIL 表示节点产物落后（检查结论），不是安装故障，
+# 不应生成 install-fail 报告。
+SUPPRESS_FAIL_REPORT=0
 
 # ---- Colors ----
 RED='\033[0;31m'
@@ -71,6 +80,8 @@ generate_fail_report() {
 	local exit_code=$?
 	# Only generate report on non-zero exit
 	[[ $exit_code -eq 0 ]] && return 0
+	# 只读自检的 FAIL 是产物落后结论，不落安装失败报告（见 SUPPRESS_FAIL_REPORT）
+	[[ "${SUPPRESS_FAIL_REPORT:-0}" -eq 1 ]] && return "$exit_code"
 
 	local report_ts
 	report_ts=$(date '+%Y%m%d-%H%M%S')
@@ -1113,6 +1124,140 @@ phase_summary() {
 	fi
 
 	_log_file "Full log: ${INSTALL_LOG}"
+
+	# 部署范围自检（节点级）：安装结束即打印本节点产物证据，避免
+	# 「一台成功即宣告全员完成」（issue 6c0d1f62）。
+	# 自检 FAIL 是产物落后结论，不改变安装成功结论，故不向上传递失败。
+	deploy_scope_check | tee -a "${INSTALL_LOG}" || true
+}
+
+# ---- Deployment scope (node-level) ----
+# 背景（issue 6c0d1f62）：三节点共享同一 beegfs release worktree，git pull 只在
+# 真正执行拉取的节点触发 post-merge；install.sh 只写执行节点的 /usr/local/bin、
+# /etc/systemd/system、/etc/logrotate.d。其余节点 worktree 已 up-to-date，不会 pull，
+# 产物永不更新。故部署范围 = 节点级：必须逐节点安装并逐节点自检。
+DEPLOY_SCOPE_TIMEOUT_OK_REGEX='^(10min|600s|600000000)$'
+DEPLOY_SCOPE_MAX_LOG_BYTES=1073741824
+
+# 从二进制 --version 抓 build stamp（configure 时写入的 git short hash）
+deploy_scope_build_stamp() {
+	local bin="$1"
+	"$bin" --version 2>/dev/null | sed -n 's/.*build: \([0-9A-Za-z._-]*\).*/\1/p' | head -1
+}
+
+deploy_scope_human_size() {
+	local bytes="${1:-0}"
+	[[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+	if ((bytes >= 1073741824)); then
+		awk -v b="$bytes" 'BEGIN{printf "%.1fG", b/1073741824}'
+	elif ((bytes >= 1048576)); then
+		awk -v b="$bytes" 'BEGIN{printf "%.1fM", b/1048576}'
+	else
+		echo "${bytes}B"
+	fi
+}
+
+# 只读采集本节点部署状态：打印 [deploy-scope] 行并设置 DEPLOY_SCOPE_RESULT
+deploy_scope_check() {
+	local node expect_build installed_build drift timeout_us logrotate_state
+	local log_bytes timer_state binary_mtime installed_dir
+	local -a reasons=()
+
+	node=$(hostname 2>/dev/null || echo unknown)
+	expect_build=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)
+	installed_dir="${PREFIX}/bin"
+	installed_build=$(deploy_scope_build_stamp "${installed_dir}/${BIN_NAME}")
+	binary_mtime=$(stat -c '%y' "${installed_dir}/${MOUNT_WATCH_NAME}" 2>/dev/null | cut -d. -f1)
+	[[ -n "$binary_mtime" ]] || binary_mtime=missing
+
+	# 与共享构建产物逐字节比对（build-release 在同一 beegfs worktree 内三节点共享）
+	drift=unknown
+	if [[ -f "${BUILD_DIR}/bin/${MOUNT_WATCH_NAME}" && -f "${installed_dir}/${MOUNT_WATCH_NAME}" ]]; then
+		local src_md5 dst_md5
+		src_md5=$(md5sum "${BUILD_DIR}/bin/${MOUNT_WATCH_NAME}" 2>/dev/null | cut -d' ' -f1)
+		dst_md5=$(md5sum "${installed_dir}/${MOUNT_WATCH_NAME}" 2>/dev/null | cut -d' ' -f1)
+		if [[ -n "$src_md5" && "$src_md5" == "$dst_md5" ]]; then
+			drift=no
+		else
+			drift=yes
+		fi
+	fi
+
+	timeout_us=$(systemctl show am-mount-watch.service -p TimeoutStartUSec --value 2>/dev/null || true)
+	[[ -n "$timeout_us" ]] || timeout_us=unknown
+	timer_state=$(systemctl is-active am-mount-watch.timer 2>/dev/null || true)
+	[[ -n "$timer_state" ]] || timer_state=unknown
+
+	logrotate_state=missing
+	[[ -f /etc/logrotate.d/am-mount-watch ]] && logrotate_state=present
+
+	log_bytes=$(stat -c %s /var/log/ai-mirror/mount-watch.log 2>/dev/null || echo 0)
+	[[ "$log_bytes" =~ ^[0-9]+$ ]] || log_bytes=0
+
+	[[ -f "${installed_dir}/${MOUNT_WATCH_NAME}" ]] || reasons+=(binary_missing)
+	[[ "$drift" == "yes" ]] && reasons+=(binary_drift)
+	[[ "$installed_build" == "$expect_build" ]] || reasons+=(build_stamp_mismatch)
+	[[ "$timeout_us" =~ $DEPLOY_SCOPE_TIMEOUT_OK_REGEX ]] || reasons+=(timeout_unbounded)
+	[[ "$logrotate_state" == "present" ]] || reasons+=(logrotate_missing)
+	((log_bytes <= DEPLOY_SCOPE_MAX_LOG_BYTES)) || reasons+=(log_too_large)
+
+	DEPLOY_SCOPE_RESULT=PASS
+	((${#reasons[@]} > 0)) && DEPLOY_SCOPE_RESULT=FAIL
+
+	echo "[deploy-scope] node=${node}"
+	echo "[deploy-scope] expect_build=${expect_build} installed_build=${installed_build:-unknown} binary_drift=${drift}"
+	echo "[deploy-scope] binary=${installed_dir}/${MOUNT_WATCH_NAME} mtime=${binary_mtime}"
+	echo "[deploy-scope] timeout_start=${timeout_us} logrotate=${logrotate_state} mount_watch_log=$(deploy_scope_human_size "$log_bytes") timer=${timer_state}"
+	if [[ "$DEPLOY_SCOPE_RESULT" == "PASS" ]]; then
+		echo "[deploy-scope] result=PASS reasons=none"
+		return 0
+	fi
+	local joined
+	joined=$(
+		IFS=,
+		echo "${reasons[*]}"
+	)
+	echo "[deploy-scope] result=FAIL reasons=${joined}"
+	return 1
+}
+
+# 只读自检：无需 sudo。FAIL 退出码 1（不生成安装失败报告）
+phase_self_check() {
+	CURRENT_PHASE="self_check"
+	SUPPRESS_FAIL_REPORT=1
+	mkdir -p "${LOG_DIR}" 2>/dev/null || true
+	deploy_scope_check | tee -a "${LOG_DIR}/deploy-check.$(date +%Y%m%d).log"
+	local rc=${PIPESTATUS[0]}
+	[[ $rc -eq 0 ]]
+}
+
+# 仅部署：复用共享 worktree 的 build-release 产物，不重新编译。
+# 用于共享 release 目录的其余节点逐节点部署（issue 6c0d1f62）。
+phase_deploy_only() {
+	CURRENT_PHASE="deploy_only"
+	local -a artifacts=("${WRAPPER_NAME}" "${BIN_NAME}" "${MOUNT_WATCH_NAME}")
+	local artifact
+	for artifact in "${artifacts[@]}"; do
+		if [[ ! -f "${BUILD_DIR}/bin/${artifact}" ]]; then
+			ERROR_MSG="Missing build artifact: ${BUILD_DIR}/bin/${artifact}"
+			fail "部署失败 (缺少构建产物 ${artifact})，请先在同一共享 worktree 执行 bash install.sh --build"
+			return 1
+		fi
+	done
+
+	# 防部署陈旧产物：构建 stamp 必须等于当前 HEAD
+	local head_short build_short
+	head_short=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)
+	build_short=$(deploy_scope_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}")
+	if [[ -n "$build_short" && "$build_short" != "$head_short" ]]; then
+		ERROR_MSG="Build artifacts stale: build=${build_short}, HEAD=${head_short}"
+		fail "构建产物落后于 HEAD (build=${build_short}, head=${head_short})，请先执行 bash install.sh --build"
+		return 1
+	fi
+
+	info "仅部署模式：复用 ${BUILD_DIR}/bin/ 构建产物（不重新编译）"
+	phase_install || return $?
+	phase_summary || return $?
 }
 
 # ---- Phase: Restart systemd ----
@@ -1338,11 +1483,20 @@ main() {
 		phase_setup || return $?
 		phase_restart_systemd || return $?
 		;;
+	--deploy-only)
+		phase_setup || return $?
+		phase_deploy_only || return $?
+		;;
+	--self-check)
+		phase_self_check || return $?
+		;;
 	--help | -h)
-		echo "Usage: bash $0 [--build|--clean|--restart-systemd|--help]"
+		echo "Usage: bash $0 [--build|--deploy-only|--self-check|--clean|--restart-systemd|--help]"
 		echo ""
 		echo "  (default)       Build and install (sudo used only when needed)"
 		echo "  --build         Build and verify only, no sudo needed"
+		echo "  --deploy-only   Install from existing ${BUILD_DIR}/bin (no rebuild, sudo needed)"
+		echo "  --self-check    Read-only node deployment check (no sudo, FAIL exit=1)"
 		echo "  --clean         Remove all installed files (sudo needed)"
 		echo "  --restart-systemd  Restart am-mount-watch systemd service + timer"
 		echo "  --help          Show this help"
@@ -1351,7 +1505,7 @@ main() {
 		CURRENT_PHASE="main"
 		ERROR_MSG="Unknown action: $action"
 		error "Unknown action: $action"
-		echo "Usage: bash $0 [--build|--clean|--help]"
+		echo "Usage: bash $0 [--build|--deploy-only|--self-check|--clean|--help]"
 		return 1
 		;;
 	esac

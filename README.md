@@ -57,9 +57,19 @@ sudo ./install.sh
 # 仅构建，不安装
 sudo ./install.sh --build
 
+# 仅部署（复用 build-release 产物，不重新编译）
+sudo ./install.sh --deploy-only
+
+# 只读部署自检（无需 sudo；产物落后时退出码 1）
+./install.sh --self-check
+
 # 卸载
 sudo ./install.sh --clean
 ```
+
+> **部署范围 = 节点级**：`install.sh` 只写执行它的节点。共享 release worktree 下
+> `git pull` 只在拉取的节点触发 post-merge，其余节点需逐节点部署（主仓
+> `scripts/deploy-all-nodes.sh`；说明见主仓 `docs/deployment-scope.md`）。
 
 **`install.sh` 执行流程**：
 

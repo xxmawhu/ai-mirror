@@ -94,12 +94,17 @@ public:
   read_state_for_path_no_stat(const fs::path &project_path);
 
   /// 查找覆盖该路径的 legacy 布局 AI 用户（home == 项目目录）。
-  /// 依据 /etc/passwd 的名字结构（..._<6 位十六进制>）与 home 前缀做纯字符串
-  /// 判断，单次扫描覆盖整条祖先链，绝不读取目标项目目录。
+  /// 只读 /etc/passwd 的名字结构与 home 关系，不访问项目目录。
+  /// 名字形态：..._<6 位小写十六进制>（路径哈希派生），或
+  /// <prefix><main_user>_<目录名>（人类可读派生，home basename 以尾段开头）。
   /// @param project_path 已按词法规范化的项目绝对路径
+  /// @param main_user 主用户名，匹配人类可读命名（空则只匹配哈希命名）
+  /// @param passwd_path 账号库路径（默认 /etc/passwd）
   /// @return 命中的最深层 legacy 用户，未命中返回 nullopt
   static std::optional<UserInfo>
-  find_legacy_ai_user_containing(const fs::path &project_path);
+  find_legacy_ai_user_containing(const fs::path &project_path,
+                                 const std::string &main_user,
+                                 const fs::path &passwd_path = "/etc/passwd");
 
   /// 以 canonical 项目路径覆盖状态中的 project_path 与 path_hash。
   /// @param info 待修正的状态（原地修改）

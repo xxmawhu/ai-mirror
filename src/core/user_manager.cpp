@@ -1085,7 +1085,9 @@ UserManager::read_state_for_path_no_stat(const fs::path &project_path) {
 }
 
 std::optional<UserInfo>
-UserManager::find_legacy_ai_user_containing(const fs::path &project_path) {
+UserManager::find_legacy_ai_user_containing(const fs::path &project_path,
+                                            const std::string &main_user,
+                                            const fs::path &passwd_path) {
   const std::string normalized =
       ai_user_index_normalize_path(project_path.string());
   if (normalized.empty()) {
@@ -1096,7 +1098,7 @@ UserManager::find_legacy_ai_user_containing(const fs::path &project_path) {
   // NSS 的开销（实测 598 条约 1ms，是 am cd 本地路径的主要耗时）。只按行做
   // string_view 切分，匹配成功后才构造字符串，全程无逐行堆分配。legacy 用户
   // 由 useradd 创建，必然在 /etc/passwd 中。
-  std::ifstream in("/etc/passwd");
+  std::ifstream in(passwd_path);
   if (!in) {
     return std::nullopt;
   }
@@ -1138,23 +1140,44 @@ UserManager::find_legacy_ai_user_containing(const fs::path &project_path) {
     if (home_view.empty() || home_view[0] != '/') {
       continue;
     }
-    if (name.size() < 8 || name.rfind('_') == std::string_view::npos) {
+    if (name.size() < 4 || name.find('_') == std::string_view::npos) {
       continue;
     }
-    // legacy 名字结构：..._<6 位小写十六进制>。
+    // legacy 命名结构（两种历史形态，home 都是项目目录本身）：
+    //   (a) ..._<6 位小写十六进制>：路径哈希派生，名字与目录名无关；
+    //   (b) <prefix><main_user>_<目录名>：人类可读派生，home basename 以尾段
+    //       开头（useradd 32 字符上限会截断目录名）。
+    bool legacy_named = false;
     const auto sep = name.rfind('_');
-    if (name.size() - sep - 1 != 6) {
-      continue;
+    if (sep != std::string_view::npos && name.size() - sep - 1 == 6) {
+      bool hex = true;
+      for (std::size_t i = sep + 1; i < name.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+          hex = false;
+          break;
+        }
+      }
+      legacy_named = hex;
     }
-    bool hex = true;
-    for (std::size_t i = sep + 1; i < name.size(); ++i) {
-      const unsigned char c = static_cast<unsigned char>(name[i]);
-      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-        hex = false;
-        break;
+    if (!legacy_named && !main_user.empty()) {
+      const auto sep0 = name.find('_');
+      if (sep0 > main_user.size() && sep0 + 1 < name.size()) {
+        const std::string_view owner = name.substr(0, sep0);
+        const bool owner_matches =
+            owner.compare(owner.size() - main_user.size(), main_user.size(),
+                          main_user) == 0;
+        if (owner_matches) {
+          const std::string_view suffix = name.substr(sep0 + 1);
+          const auto slash = home_view.rfind('/');
+          const std::string_view home_base =
+              home_view.substr(slash == std::string_view::npos ? 0 : slash + 1);
+          legacy_named = home_base.size() >= suffix.size() &&
+                         home_base.compare(0, suffix.size(), suffix) == 0;
+        }
       }
     }
-    if (!hex) {
+    if (!legacy_named) {
       continue;
     }
     // 先做纯字符串的祖先判断（最便宜），只有 home 命中目标祖先的极少数

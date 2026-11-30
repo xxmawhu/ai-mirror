@@ -2497,8 +2497,12 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
   }
 
   // legacy 布局（home == 项目目录）兜底：一次 passwd 扫描覆盖整条祖先链。
+  // 覆盖 `..._<6hex>` 与人类可读 `<prefix><main_user>_<目录名>` 两种历史命名
+  // （后者曾由读取项目目录内的 .am_status 命中，零 stat
+  // 改造后必须靠名字结构）。
   if (!state) {
-    state = core::UserManager::find_legacy_ai_user_containing(target);
+    state =
+        core::UserManager::find_legacy_ai_user_containing(target, main_user);
   }
 
   if (state) {

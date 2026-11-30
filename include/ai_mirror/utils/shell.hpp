@@ -82,8 +82,10 @@ bool is_path_allowed_no_system_check(
     const std::vector<fs::path> &allowed_bases = {});
 uid_t get_login_uid();
 
-// Check if the current effective user is a member of the specified group.
-// Checks both primary group (from passwd entry) and supplementary groups.
+// Check whether the invoking user is a member of the specified group.
+// Without sudo/setuid the process groups are the caller's groups and are
+// compared directly (skips getpwuid/getgrouplist NSS work); root/sudo keeps
+// the SUDO_UID + passwd-group lookup.
 bool is_group_member(const std::string &group_name);
 
 // Reconcile AI user's supplementary groups against the configured groups

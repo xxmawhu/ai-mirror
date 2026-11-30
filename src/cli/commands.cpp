@@ -3743,6 +3743,12 @@ _am() {
 		echo "error: am binary not found at $_am_bin" >&2
 		return 1
 	fi
+	# 'cd' never needs sudo: call the implementation binary directly and skip
+	# the wrapper's extra exec (~2ms on this host).  ai-mirror-bin enforces the
+	# same ai-mirror group gate.  Fall back to the wrapper if it is not beside
+	# it (custom PREFIX layout).
+	local _am_real_bin="${_am_bin%/*}/ai-mirror-bin"
+	[[ -x "$_am_real_bin" ]] || _am_real_bin="$_am_bin"
 
 	# Diagnostic: show what 'am' currently is
 	if [[ "${1:-}" == "--type" ]]; then
@@ -3762,12 +3768,12 @@ _am() {
 		# 二进制用单引号转义所有值，路径含空格/引号也安全。
 		local _am_action _am_path _am_user _am_ssh_key _am_known_hosts _am_remote_cmd
 		local _am_shell_out
-		_am_shell_out=$("$_am_bin" "$@" --dry-run --shell 2>/dev/null)
+		_am_shell_out=$("$_am_real_bin" "$@" --dry-run --shell 2>/dev/null)
 		local ret=$?
 
 		if [[ $ret -ne 0 ]]; then
 			# Binary reported error — re-run without --dry-run to show errors
-			"$_am_bin" "$@"
+			"$_am_real_bin" "$@"
 			return $?
 		fi
 		eval "$_am_shell_out"

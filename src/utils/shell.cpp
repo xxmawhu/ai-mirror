@@ -2,6 +2,7 @@
 #include "ai_mirror/security/path_validator.hpp"
 #include "ai_mirror/utils/logger.hpp"
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -795,6 +796,37 @@ bool is_group_member(const std::string &group_name) {
     return false;
   }
   gid_t target_gid = gr->gr_gid;
+
+  // Fast path (am cd hot path): without sudo/setuid the process' own groups
+  // ARE the invoking user's groups, so compare against getegid()/getgroups()
+  // and skip the getpwuid()+getgrouplist() NSS lookups (measured ~3ms per
+  // call on this host, mostly nscd/userdb socket attempts).  Never take this
+  // path as root: sudo sets real and effective uid to 0, so the process
+  // groups are root's and the invoking user must come from SUDO_UID.
+  const char *sudo_uid_env = std::getenv("SUDO_UID");
+  const bool under_sudo = sudo_uid_env != nullptr && sudo_uid_env[0] != '\0' &&
+                          std::strtoul(sudo_uid_env, nullptr, 10) != 0;
+  const uid_t euid = geteuid();
+  if (!under_sudo && euid != 0 && getuid() == euid) {
+    if (getegid() == target_gid) {
+      return true;
+    }
+    const int count = getgroups(0, nullptr);
+    if (count <= 0) {
+      return false;
+    }
+    std::vector<gid_t> groups(static_cast<std::size_t>(count));
+    const int got = getgroups(count, groups.data());
+    if (got < 0) {
+      return false;
+    }
+    for (int i = 0; i < got; ++i) {
+      if (groups[static_cast<std::size_t>(i)] == target_gid) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   // Use get_login_uid() to get the real user (via SUDO_UID or
   // /proc/self/loginuid), falling back to geteuid() for non-sudo scenarios.

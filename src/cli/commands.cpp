@@ -2437,8 +2437,27 @@ static int exec_ssh_interactive(const std::string &ai_user,
   return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
-int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose,
-           bool dry_run) {
+// 输出 shell 赋值供 `am init bash` 的函数直接 eval。
+// 值用单引号 shell 转义（shell_escape），路径中的引号/空格/美元符均安全；
+// 相比 shell 侧调用 python3 解析 JSON，省掉一次解释器启动（实测 ~150ms）。
+static void print_shell_decision(const nlohmann::json &j) {
+  const std::string action = j.value("action", "");
+  std::cout << "_am_action=" << utils::shell_escape(action) << "\n";
+  std::cout << "_am_path=" << utils::shell_escape(j.value("path", "")) << "\n";
+  if (action == "ssh") {
+    std::cout << "_am_user=" << utils::shell_escape(j.value("user", ""))
+              << "\n";
+    std::cout << "_am_ssh_key=" << utils::shell_escape(j.value("ssh_key", ""))
+              << "\n";
+    std::cout << "_am_known_hosts="
+              << utils::shell_escape(j.value("known_hosts", "")) << "\n";
+    std::cout << "_am_remote_cmd="
+              << utils::shell_escape(j.value("remote_cmd", "")) << "\n";
+  }
+}
+
+int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
+           bool shell_output) {
   std::string main_user = utils::get_effective_username();
 
   // 纯词法解析：不 stat 任何目标路径。stat 一个 stale BeeGFS bind mount
@@ -2532,8 +2551,8 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose,
     remote_cmd += escaped_ai_path;
     remote_cmd += "' && exec bash -l";
 
-    // Dry-run: output JSON decision to stdout, do not exec SSH
-    if (dry_run) {
+    // Dry-run / shell mode: output decision to stdout, do not exec SSH
+    if (dry_run || shell_output) {
       nlohmann::json j;
       j["action"] = "ssh";
       j["user"] = ai_user;
@@ -2542,7 +2561,11 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose,
       j["remote_cmd"] = remote_cmd;
       j["ssh_key"] = ssh_key;
       j["known_hosts"] = known_hosts;
-      std::cout << j.dump() << std::endl;
+      if (shell_output) {
+        print_shell_decision(j);
+      } else {
+        std::cout << j.dump() << std::endl;
+      }
       return 0;
     }
 
@@ -2561,7 +2584,11 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose,
     nlohmann::json j;
     j["action"] = "cd";
     j["path"] = target_str;
-    std::cout << j.dump() << std::endl;
+    if (shell_output) {
+      print_shell_decision(j);
+    } else {
+      std::cout << j.dump() << std::endl;
+    }
   }
   return 0;
 }
@@ -3731,21 +3758,19 @@ _am() {
 	#   No intermediate files, no /tmp/ operations, no stderr markers.
 	# For other commands: pass through directly (preserves SSH raw terminal).
 	if [[ "$1" == "cd" ]]; then
-		# Phase 1: get decision as JSON from binary (dry-run)
-		# Pass all original args + --dry-run to binary
-		# Binary outputs JSON: {"action":"cd","path":"..."} or
-		#                      {"action":"ssh","user":"...","path":"...",
-		#                       "ai_user_path":"...","remote_cmd":"...",
-		#                       "ssh_key":"...","known_hosts":"..."}
-		local _am_json
-		_am_json=$("$_am_bin" "$@" --dry-run 2>/dev/null)
-		local ret=$?
+		# Phase 1+2: 一次调用拿到 shell 赋值并直接 eval（无 python3、无临时文件）。
+	# 二进制用单引号转义所有值，路径含空格/引号也安全。
+	local _am_action _am_path _am_user _am_ssh_key _am_known_hosts _am_remote_cmd
+	local _am_shell_out
+	_am_shell_out=$("$_am_bin" "$@" --dry-run --shell 2>/dev/null)
+	local ret=$?
 
-		if [[ $ret -ne 0 ]]; then
-			# Binary reported error — re-run without --dry-run to show errors
-			"$_am_bin" "$@"
-			return $?
-		fi
+	if [[ $ret -ne 0 ]]; then
+		# Binary reported error — re-run without --dry-run to show errors
+		"$_am_bin" "$@"
+		return $?
+	fi
+	eval "$_am_shell_out"
 
 		# Phase 2: parse JSON and execute
 		# Extract fields using Python (robust JSON parsing, no intermediate files)

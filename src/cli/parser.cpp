@@ -88,6 +88,7 @@ int parse_and_run(int argc, char **argv) {
   // cd
   std::string cd_path;
   bool cd_dry_run = false;
+  bool cd_shell = false;
   auto *cd_cmd = app.add_subcommand(
       "cd",
       "切换身份\n"
@@ -98,6 +99,9 @@ int parse_and_run(int argc, char **argv) {
   cd_cmd->add_option("path", cd_path, "目标路径")->required();
   cd_cmd->add_flag("--dry-run", cd_dry_run,
                    "输出 JSON 决策到 stdout，不执行 SSH/cd");
+  cd_cmd->add_flag("--shell", cd_shell,
+                   "输出 shell 赋值（_am_action/_am_path/_am_user 等），"
+                   "供 am init bash 的 shell 函数直接 eval");
 
   // frz
   std::string frz_path;
@@ -243,7 +247,7 @@ int parse_and_run(int argc, char **argv) {
     }
     return ret;
   } else if (cd_cmd->parsed()) {
-    return cmd_cd(cd_path, verbose, cd_dry_run);
+    return cmd_cd(cd_path, verbose, cd_dry_run, cd_shell);
   } else if (app.got_subcommand("list")) {
     return cmd_list(verbose);
   } else if (app.got_subcommand("health")) {

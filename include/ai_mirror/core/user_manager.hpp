@@ -89,9 +89,11 @@ public:
   /// `am cd` 专用（stale BeeGFS bind mount 上 stat 会进入不可中断 D 状态）：
   /// 只访问本机索引、/home 下状态文件与 /etc/passwd。
   /// @param project_path 已按词法规范化的项目绝对路径
+  /// @param home_root AI 用户 home 根目录（默认 /home）
   /// @return 命中返回状态，未登记 / 状态不可读返回 nullopt
   static std::optional<UserInfo>
-  read_state_for_path_no_stat(const fs::path &project_path);
+  read_state_for_path_no_stat(const fs::path &project_path,
+                              const fs::path &home_root = "/home");
 
   /// 查找覆盖该路径的 legacy 布局 AI 用户（home == 项目目录）。
   /// 只读 /etc/passwd 的名字结构与 home 关系，不访问项目目录。

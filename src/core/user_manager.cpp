@@ -1032,7 +1032,8 @@ UserManager::read_state_for_project(const fs::path &project_path,
 }
 
 std::optional<UserInfo>
-UserManager::read_state_for_path_no_stat(const fs::path &project_path) {
+UserManager::read_state_for_path_no_stat(const fs::path &project_path,
+                                         const fs::path &home_root) {
   // `am cd` 专用：任何分支都不得 stat/open 目标项目路径（stale BeeGFS bind
   // mount 上会进入不可中断 D 状态）。只访问本机索引、/home 下状态文件与
   // /etc/passwd。
@@ -1044,8 +1045,7 @@ UserManager::read_state_for_path_no_stat(const fs::path &project_path) {
 
   // 1) 索引命中：项目路径与用户名都由索引给出。
   if (auto entry = ai_user_index_lookup(normalized)) {
-    if (auto state =
-            read_state_file(fs::path(kAiUserHomeRoot) / entry->username)) {
+    if (auto state = read_state_file(home_root / entry->username)) {
       state->project_path = entry->project_path;
       state->path_hash = compute_path_hash(fs::path(entry->project_path));
       return state;
@@ -1056,11 +1056,17 @@ UserManager::read_state_for_path_no_stat(const fs::path &project_path) {
   }
 
   // 2) 旧路径哈希派生（升级前用户）：只读 /home 下的状态文件。
-  const fs::path legacy_home = fs::path(kAiUserHomeRoot) /
-                               ai_user_home_name(make_ai_user_hash(normalized));
+  const fs::path legacy_home =
+      home_root / ai_user_home_name(make_ai_user_hash(normalized));
   if (auto state = read_state_file(legacy_home)) {
-    if (state->project_path.empty()) {
+    // 旧状态文件常缺 project_path，read_state_file 会把它回填为 home_dir。
+    // 这类用户 home 是 /home/ai_<hash>，并不等于项目目录；用户名由
+    // hash(normalized) 派生，normalized 就是真正的项目根。不覆盖会让
+    // ai_user_access_path 退化成 /home/ai_<hash>/<相对路径>（该路径不存在），
+    // 远端 cd 报 No such file or directory（am cd 不切换用户）。
+    if (state->project_path.empty() || state->project_path == state->home_dir) {
       state->project_path = normalized;
+      state->path_hash = compute_path_hash(fs::path(normalized));
     }
     return state;
   }

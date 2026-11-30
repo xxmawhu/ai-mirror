@@ -3758,41 +3758,21 @@ _am() {
 	#   No intermediate files, no /tmp/ operations, no stderr markers.
 	# For other commands: pass through directly (preserves SSH raw terminal).
 	if [[ "$1" == "cd" ]]; then
-		# Phase 1+2: 一次调用拿到 shell 赋值并直接 eval（无 python3、无临时文件）。
-	# 二进制用单引号转义所有值，路径含空格/引号也安全。
-	local _am_action _am_path _am_user _am_ssh_key _am_known_hosts _am_remote_cmd
-	local _am_shell_out
-	_am_shell_out=$("$_am_bin" "$@" --dry-run --shell 2>/dev/null)
-	local ret=$?
-
-	if [[ $ret -ne 0 ]]; then
-		# Binary reported error — re-run without --dry-run to show errors
-		"$_am_bin" "$@"
-		return $?
-	fi
-	eval "$_am_shell_out"
-
-		# Phase 2: parse JSON and execute
-		# Extract fields using Python (robust JSON parsing, no intermediate files)
+		# Phase 1+2: 一次调用拿到 shell 赋值并直接 eval（不启动解释器、无临时文件）。
+		# 二进制用单引号转义所有值，路径含空格/引号也安全。
 		local _am_action _am_path _am_user _am_ssh_key _am_known_hosts _am_remote_cmd
-		eval "$(echo "$_am_json" | python3 -c "
-import json, shlex, sys
-try:
-    d = json.load(sys.stdin)
-    a = d.get('action', '')
-    print(f'_am_action={shlex.quote(a)}')
-    print(f'_am_path={shlex.quote(d.get(\"path\", \"\"))}')
-    if a == 'ssh':
-        print(f'_am_user={shlex.quote(d.get(\"user\", \"\"))}')
-        print(f'_am_ssh_key={shlex.quote(d.get(\"ssh_key\", \"\"))}')
-        print(f'_am_known_hosts={shlex.quote(d.get(\"known_hosts\", \"\"))}')
-        print(f'_am_remote_cmd={shlex.quote(d.get(\"remote_cmd\", \"\"))}')
-except (json.JSONDecodeError, KeyError) as e:
-    print('_am_action=error')
-    sys.exit(1)
-")"
+		local _am_shell_out
+		_am_shell_out=$("$_am_bin" "$@" --dry-run --shell 2>/dev/null)
+		local ret=$?
 
-		if [[ "$_am_action" == "cd" ]]; then
+		if [[ $ret -ne 0 ]]; then
+			# Binary reported error — re-run without --dry-run to show errors
+			"$_am_bin" "$@"
+			return $?
+		fi
+		eval "$_am_shell_out"
+
+	if [[ "$_am_action" == "cd" ]]; then
 			builtin cd "$_am_path" 2>/dev/null
 			return 0
 		elif [[ "$_am_action" == "ssh" ]]; then

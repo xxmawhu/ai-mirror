@@ -42,6 +42,40 @@ std::optional<fs::path> PathResolver::resolve(const fs::path &p) {
   return weak;
 }
 
+fs::path PathResolver::resolve_lexical(const fs::path &p,
+                                       const std::string &main_user) {
+  if (p.empty()) {
+    return {};
+  }
+
+  const std::string raw = p.string();
+  fs::path expanded = p;
+  if (raw == "~" || raw.rfind("~/", 0) == 0) {
+    std::string home = utils::get_effective_home();
+    if (home.empty() && !main_user.empty()) {
+      home = utils::get_home_dir(main_user);
+    }
+    if (home.empty()) {
+      return {};
+    }
+    expanded = raw == "~" ? fs::path(home) : fs::path(home) / raw.substr(2);
+  }
+
+  if (expanded.is_relative()) {
+    std::error_code ec;
+    expanded = fs::absolute(expanded, ec);
+    if (ec) {
+      return {};
+    }
+  }
+
+  std::string normalized = expanded.lexically_normal().string();
+  while (normalized.size() > 1 && normalized.back() == '/') {
+    normalized.pop_back();
+  }
+  return fs::path(normalized);
+}
+
 fs::path PathResolver::to_ai_user_path(const fs::path &main_path,
                                        const std::string &ai_user,
                                        const std::string &main_user,

@@ -11,6 +11,14 @@ namespace ai_mirror::core {
 class PathResolver {
 public:
   static std::optional<fs::path> resolve(const fs::path &p);
+
+  /// 纯词法解析：~ 展开 + 绝对化 + lexically_normal，不做任何 stat。
+  /// `am cd` 快速路径专用（stat 目标 stale bind mount 会挂死）。
+  /// @param p 用户输入路径
+  /// @param main_user 主用户（用于 ~ 展开，空则用当前有效用户）
+  /// @return 规范化绝对路径；输入为空或无法绝对化时返回空路径
+  static fs::path resolve_lexical(const fs::path &p,
+                                  const std::string &main_user = {});
   static fs::path to_ai_user_path(const fs::path &main_path,
                                   const std::string &ai_user,
                                   const std::string &main_user,

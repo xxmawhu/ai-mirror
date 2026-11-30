@@ -25,6 +25,8 @@ std::string ai_user_home_name(std::string_view hash);
 fs::path ai_user_home(std::string_view hash);
 
 /// 由规范绝对项目路径生成 home 目录路径。
+/// 先查本机索引（新建用户名为随机哈希）；索引未命中时退回旧路径哈希派生，
+/// 兼容升级前创建的用户。
 /// @param canonical_project_path 已规范化的绝对项目路径
 /// @return home 目录路径
 fs::path ai_user_home_for_project(const fs::path &canonical_project_path);

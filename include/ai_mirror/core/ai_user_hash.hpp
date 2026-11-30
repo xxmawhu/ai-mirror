@@ -13,9 +13,16 @@ inline constexpr std::string_view kAiUserHashAlphabet =
     "0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// 由种子生成 AI 用户哈希：SHA-256 后按 base36 截取 kAiUserHashLength 位。
-/// @param seed 稳定种子，项目用户传规范绝对项目路径
+/// 旧布局（2026-11 前创建的用户）用项目路径作种子，保留该函数仅用于
+/// 兼容查找；新建用户一律使用 make_random_ai_user_hash()。
+/// @param seed 稳定种子，历史调用方传规范绝对项目路径
 /// @return 12 位小写 base36 字符串；SHA-256 不可用时为空串
 std::string make_ai_user_hash(std::string_view seed);
+
+/// 生成随机 AI 用户哈希：不依赖项目路径，每次调用独立取样。
+/// 同一项目路径在不同服务器上得到不同用户名（多机隔离要求）。
+/// @return 12 位小写 base36 字符串；随机源不可用时为空串
+std::string make_random_ai_user_hash();
 
 /// 判断字符串是否为合法 AI 用户哈希。
 /// @param value 待校验字符串

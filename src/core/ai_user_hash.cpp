@@ -1,11 +1,12 @@
 // DESIGN BACKGROUND
-// AI 用户 home 目录名需要由项目路径稳定派生，且不同项目之间冲突概率可忽略。
+// AI 用户 home 目录名需要与项目路径解耦：多台服务器上同一项目路径必须得到
+// 不同的 AI 用户，避免跨机同名账号互相干扰；历史用户仍按路径哈希命名。
 // DESIGN RATIONALE
-// 取 SHA-256 摘要按大端整数做 base36 编码并截断 12 位，字符集仅 [0-9a-z]，
-// 可直接用于 Linux 用户名与目录名，无需转义。
+// 新建用户名取 CSPRNG 随机值按 base36 编码 12 位（约 62 bit），字符集仅
+// [0-9a-z]，可直接用于 Linux 用户名与目录名。旧路径哈希保留为兼容查找通道。
 // EVIDENCE
-// 12 位 base36 约 62 bit，远高于旧布局 6 位十六进制的 24 bit；
-// tests/unit/test_ai_user_home.cpp 覆盖格式、确定性与字符集校验。
+// 12 位 base36 约 62 bit，碰撞概率可忽略；随机源失败返回空串，由调用方
+// 拒绝创建。项目路径 → 用户名的映射由 ai_user_index 持久化。
 
 #include "ai_mirror/core/ai_user_hash.hpp"
 
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 
 namespace ai_mirror::core {
 namespace {
@@ -63,6 +65,34 @@ std::string make_ai_user_hash(std::string_view seed) {
     reversed.insert(0, kAiUserHashLength - reversed.size(), '0');
   }
   return reversed.substr(0, kAiUserHashLength);
+}
+
+std::string make_random_ai_user_hash() {
+  // 12 位 base36 需要 12 个独立均匀取样。252 = 36 * 7，故拒绝 >= 252 的
+  // 字节即可保持均匀分布；单轮 24 字节足以填满 12 位，最多 4 轮（失败概率
+  // 约 (5/256)^96），仍失败则返回空串，由调用方拒绝创建（fail-closed）。
+  std::array<unsigned char, 24> buf{};
+  std::string out;
+  out.reserve(kAiUserHashLength);
+  for (int attempt = 0; attempt < 4 && out.size() < kAiUserHashLength;
+       ++attempt) {
+    if (RAND_bytes(buf.data(), static_cast<int>(buf.size())) != 1) {
+      return {};
+    }
+    for (unsigned char byte : buf) {
+      if (byte >= 252) {
+        continue;
+      }
+      out.push_back(kAiUserHashAlphabet[byte % 36]);
+      if (out.size() == kAiUserHashLength) {
+        break;
+      }
+    }
+  }
+  if (out.size() != kAiUserHashLength) {
+    return {};
+  }
+  return out;
 }
 
 bool is_valid_ai_user_hash(std::string_view value) {

@@ -9,6 +9,7 @@
 
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/ai_user_hash.hpp"
+#include "ai_mirror/core/ai_user_index.hpp"
 
 namespace ai_mirror::core {
 
@@ -21,6 +22,12 @@ fs::path ai_user_home(std::string_view hash) {
 }
 
 fs::path ai_user_home_for_project(const fs::path &canonical_project_path) {
+  // 先查本机索引（新建用户名为随机哈希，无法由路径派生）。索引未命中时退
+  // 回旧路径哈希派生，覆盖升级前创建、尚未登记索引的用户。
+  const auto entry = ai_user_index_lookup(canonical_project_path.string());
+  if (entry) {
+    return fs::path(kAiUserHomeRoot) / entry->username;
+  }
   return ai_user_home(make_ai_user_hash(canonical_project_path.string()));
 }
 

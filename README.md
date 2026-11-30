@@ -23,7 +23,7 @@
 | 角色 | 示例 | 说明 |
 |------|------|------|
 | 主用户 | `maxx` | 拥有 sudo 权限，管理所有 ai-user |
-| AI用户 | `ai_2g5vkx17nls6` | 每个项目一个，home 为 `/home/ai_<hash>`，仅拥有该项目目录的写权限 |
+| AI用户 | `ai_2g5vkx17nls6` | 每个项目一个，用户名随机生成（不依赖项目路径），home 为 `/home/ai_<hash>`，仅拥有该项目目录的写权限 |
 
 权限模型：
 - 主用户的配置文件（`.bashrc`, `.config` 等）通过 bind mount 只读挂载到 ai-user home
@@ -214,8 +214,8 @@ am create <project_path>
 为指定项目创建独立的 ai-user，完成全部初始化。
 
 **执行流程**:
-1. 创建 Linux 用户（用户名 = `ai_<项目路径 SHA256 的 12 位 base36 哈希>`）
-2. 创建独立 home 目录 `/home/ai_<hash>`（与项目目录分离）
+1. 创建 Linux 用户（用户名 = `ai_<12 位随机 base36 哈希>`，不使用项目路径作种子）
+2. 创建独立 home 目录 `/home/ai_<hash>`（与项目目录分离），并把 `项目路径 → 用户名` 映射登记到本机索引 `/var/lib/ai-mirror/projects/`
 3. 设置 SSH 免密登录（生成密钥对 + authorized_keys）
 4. bind mount 主用户的配置文件（`.bashrc`, `.config` 等；`write_paths` 列出的目录为可读可写）
 5. 授予项目目录读写权限（项目目录保留在原位置）

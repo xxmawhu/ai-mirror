@@ -44,13 +44,18 @@ struct UserInfo {
   std::vector<MountInfo> mounts; ///< persisted bind mount list
 };
 
-// AI user management with deterministic username generation.
+// AI user management with random username generation.
 //
 // Username/home strategy (current):
-// - Format: ai_<hash>, hash = first 12 base36 chars of SHA256(canonical path)
+// - Format: ai_<hash>, hash = 12 random base36 chars (CSPRNG, no path input)
 // - Home: /home/ai_<hash>, created and owned by the AI user, mode 0755
 // - The project directory stays at its original location and is separate from
 //   the home; the AI user is granted write access to it.
+// - 项目路径 → 用户名 映射持久化在 /var/lib/ai-mirror/projects
+//   （见 ai_user_index.hpp）；同一路径在不同服务器得到不同账号。
+//
+// Pre-2026-11 current layout (still readable, never created):
+// - Format: ai_<sha256(canonical path) 前 12 位 base36>
 //
 // Legacy format (still readable and removable, never created):
 // - Format: {prefix}{main_user}_{path_hash[:6]}, home = project directory
@@ -70,13 +75,31 @@ public:
 
   static std::optional<UserInfo> read_state(const fs::path &project_dir);
 
-  /// 按项目路径读取当前布局的状态文件（home 名由 canonical 路径哈希派生）。
+  /// 按项目路径读取当前布局的状态文件。
+  /// 查找顺序：本机索引（随机用户名的唯一来源）→ 旧路径哈希派生 →
+  /// 扫描 home_root 下 .am_status 反查。
   /// @param project_path 项目路径，内部规范化为 canonical 绝对路径
   /// @param home_root AI 用户 home 根目录（默认 /home）
   /// @return 状态；project_path 与 path_hash 以解析出的 canonical 项目路径为准
   static std::optional<UserInfo>
   read_state_for_project(const fs::path &project_path,
                          const fs::path &home_root = "/home");
+
+  /// 按项目路径读取状态，但绝不对项目路径做 stat/open。
+  /// `am cd` 专用（stale BeeGFS bind mount 上 stat 会进入不可中断 D 状态）：
+  /// 只访问本机索引、/home 下状态文件与 /etc/passwd。
+  /// @param project_path 已按词法规范化的项目绝对路径
+  /// @return 命中返回状态，未登记 / 状态不可读返回 nullopt
+  static std::optional<UserInfo>
+  read_state_for_path_no_stat(const fs::path &project_path);
+
+  /// 查找覆盖该路径的 legacy 布局 AI 用户（home == 项目目录）。
+  /// 依据 /etc/passwd 的名字结构（..._<6 位十六进制>）与 home 前缀做纯字符串
+  /// 判断，单次扫描覆盖整条祖先链，绝不读取目标项目目录。
+  /// @param project_path 已按词法规范化的项目绝对路径
+  /// @return 命中的最深层 legacy 用户，未命中返回 nullopt
+  static std::optional<UserInfo>
+  find_legacy_ai_user_containing(const fs::path &project_path);
 
   /// 以 canonical 项目路径覆盖状态中的 project_path 与 path_hash。
   /// @param info 待修正的状态（原地修改）

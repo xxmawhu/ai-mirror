@@ -71,12 +71,6 @@ static bool validate_ai_user_ownership(const std::string &ai_user,
   return core::UserManager::is_ai_user_of(ai_user, main_user, prefix);
 }
 
-// Current-layout user name for a canonical project path: ai_<hash>.
-static std::string new_ai_username_for_project(const fs::path &project) {
-  return std::string(core::kAiUserHomePrefix) +
-         core::make_ai_user_hash(project.string());
-}
-
 // True if the listed user belongs to main_user (used by list/status/health).
 static bool is_ai_user_of(const core::UserInfo &info,
                           const std::string &main_user,
@@ -2445,19 +2439,15 @@ static int exec_ssh_interactive(const std::string &ai_user,
 
 int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose,
            bool dry_run) {
-  auto config = core::ConfigParser::load_default();
-  std::string prefix = config.user.prefix;
-
   std::string main_user = utils::get_effective_username();
 
-  auto target_opt = core::PathResolver::resolve(path);
-  if (!target_opt) {
+  // 纯词法解析：不 stat 任何目标路径。stat 一个 stale BeeGFS bind mount
+  // 目标会进入不可中断 D 状态，SIGKILL 与超时都无效（issue
+  // 2026-06-23-stale-mount-d-state）。路径不存在时由 shell 的 builtin cd /
+  // 远端 cd 报错，正是我们希望的最快失败方式。
+  fs::path target = core::PathResolver::resolve_lexical(path, main_user);
+  if (target.empty()) {
     std::cerr << "Cannot resolve path: " << path << std::endl;
-    return 1;
-  }
-  fs::path target = *target_opt;
-  if (!fs::exists(target)) {
-    std::cerr << "Path does not exist: " << path << std::endl;
     return 1;
   }
 
@@ -2473,188 +2463,48 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose,
     return 1;
   }
 
-  if (!security::validate_mount_source(target)) {
-    std::cerr << "Path not in allowed directory: " << target_str << std::endl;
-    return 1;
-  }
-
-  // Primary method: find .am_status by walking up from target directory
-  // This works for any filesystem (BeeGFS, NFS, local) regardless of home_dir
-  // location
-  fs::path search_path = target;
+  // 项目 → AI 用户查找：只读本机索引（/var/lib/ai-mirror/projects）、/home
+  // 下的 .am_status 与 /etc/passwd，绝不触碰目标挂载点，因此不存在 stat
+  // 挂死风险。命中 AI 项目前不加载配置文件（load_default 会在 BeeGFS home
+  // 上多次 stat + 解析 toml，实测 3.4ms，是本地 cd 的主要耗时）。
   std::optional<core::UserInfo> state;
-  std::error_code ec;
-
-  while (!search_path.empty() && search_path != "/" && search_path != "/home") {
-    state = core::UserManager::read_state(search_path);
+  for (fs::path probe = target;
+       !probe.empty() && probe != "/" && probe != "/home";
+       probe = probe.parent_path()) {
+    state = core::UserManager::read_state_for_path_no_stat(probe);
     if (state) {
       break;
     }
-    search_path = search_path.parent_path();
   }
 
-  // Current layout (home separated from the project) needs no extra lookup
-  // here: read_state() already falls back to read_state_for_project(), which
-  // derives /home/ai_<hash> from each candidate ancestor.
-  // read_state_for_project also overrides project_path with the resolved
-  // project, so legacy state files that lack project_path no longer remap the
-  // project into the AI home.
+  // legacy 布局（home == 项目目录）兜底：一次 passwd 扫描覆盖整条祖先链。
+  if (!state) {
+    state = core::UserManager::find_legacy_ai_user_containing(target);
+  }
 
   if (state) {
+    auto config = core::ConfigParser::load_default();
+    std::string prefix = config.user.prefix;
     std::string ai_user = state->username;
 
-    // Self-heal legacy state files: when the state was located through its
-    // project-derived home, persist the authoritative project_path/path_hash
-    // so commands reading the file directly (am status, am-mount-watch) see
-    // the real path.  `am cd` runs under sudo, so the root-owned file is
-    // writable; as an unprivileged caller the repair is skipped.
-    if (::geteuid() == 0) {
-      fs::path probe = target;
-      while (!probe.empty() && probe != "/" && probe != "/home") {
-        if (core::ai_user_home_for_project(probe) ==
-            fs::path(state->home_dir)) {
-          core::UserManager::repair_state_project_path(
-              fs::path(state->home_dir), probe);
-          break;
-        }
-        probe = probe.parent_path();
-      }
-    }
-
-    // NOTE: am cd must NOT perform any filesystem operations (stat, mount)
-    // on the target mount path.  stat() on a stale BeeGFS bind mount target
-    // enters uninterruptible D (uninterruptible sleep) state and hangs
-    // indefinitely.  See issue 2026-06-23-stale-mount-d-state.
-    //
-    // However, we CAN do a safe in-memory check: compare the project's
-    // config mount paths against the mounts recorded in .am_status.
-    // If the config expects a mount that .am_status doesn't have, the user
-    // needs to run 'am update' to sync the new mount.  This is a pure
-    // string comparison — no stat(), no mount operations, no hang risk.
-    {
-      // Build set of mount TARGETS from .am_status
-      std::unordered_map<std::string, bool> status_modes;
-      for (const auto &m : state->mounts) {
-        status_modes[m.target] = m.read_only;
-      }
-      // Check config mount paths against status targets
-      // NOTE: Must resolve (canonicalize) paths the same way do_configure()
-      // does, to handle trailing slashes, symlinks, etc.  do_configure() calls
-      // PathResolver::resolve() before to_ai_user_path(); if we skip that step
-      // here, a raw config path like "/foo/.share/" (trailing slash) produces a
-      // different expected target than the resolved "/foo/.share" stored in
-      // .am_status, causing a false "not configured" warning.  See issue
-      // 2026-07-10-cmd-cd-mount-check-false-positive.
-      std::vector<std::string> missing;
-      std::vector<std::string> mode_mismatch;
-      for (const auto &spec : config.mount_specs()) {
-        auto source_opt = core::PathResolver::resolve(spec.path.string());
-        if (!source_opt)
-          continue; // skip unresolvable paths (no stat, safe)
-        auto expected = core::PathResolver::to_ai_user_path(
-            *source_opt, ai_user, main_user, state->home_dir);
-        auto mode_it = status_modes.find(expected.string());
-        if (mode_it == status_modes.end()) {
-          missing.push_back(spec.path.string());
-        } else if (mode_it->second != spec.read_only) {
-          mode_mismatch.push_back(spec.path.string());
-        }
-      }
-      if (!missing.empty()) {
-        std::cerr << "warning: " << missing.size()
-                  << " mount(s) not configured for this project:" << std::endl;
-        for (const auto &m : missing) {
-          std::cerr << "  - " << m << std::endl;
-        }
-        std::cerr << "  Run 'am update " << target_str << "' to sync."
-                  << std::endl;
-      }
-      if (!mode_mismatch.empty()) {
-        std::cerr << "warning: " << mode_mismatch.size()
-                  << " mount(s) with changed read/write mode:" << std::endl;
-        for (const auto &m : mode_mismatch) {
-          std::cerr << "  - " << m << std::endl;
-        }
-        std::cerr << "  Run 'am update " << target_str << "' to sync."
-                  << std::endl;
-      }
-    }
-
-    // Validate SSH key exists
-    std::string ssh_key = config.ssh.key_path.string();
-    if (ssh_key.empty()) {
-      std::cerr << "error: no SSH key configured" << std::endl;
-      return 1;
-    }
-    if (!fs::exists(ssh_key, ec)) {
-      std::cerr << "error: SSH key missing: " << ssh_key << ". Run 'am update "
-                << target_str << "' first." << std::endl;
-      return 1;
-    }
-
-    // Validate path is under main_user's allowed directories
-    if (!utils::is_path_allowed(target, main_user, config.user.allowed_bases)) {
-      std::cerr << "error: invalid path: '" << target_str
-                << "' (must be under $HOME or allowed bases)" << std::endl;
-      return 1;
-    }
-
-    // Validate AI user ownership (legacy prefix or ai_<hash> via .am_status)
+    // 归属校验：legacy 名字前缀或 .am_status 的 main_user 字段。
     if (!validate_ai_user_ownership(ai_user, main_user, prefix)) {
       std::cerr << "error: invalid AI user: '" << ai_user
                 << "' (not managed by '" << main_user << "')" << std::endl;
       return 1;
     }
 
-    // Check if key is in authorized_keys (debug info)
-    fs::path ssh_dir = fs::path(state->home_dir) / ".ssh";
-    fs::path auth_keys = ssh_dir / "authorized_keys";
-    bool key_authorized = false;
-    if (fs::exists(auth_keys, ec) && !ec) {
-      std::ifstream ak(auth_keys);
-      fs::path main_pub = fs::path(ssh_key + ".pub");
-      std::ifstream pk(main_pub);
-      if (pk.is_open()) {
-        std::string pub_key_line, auth_line;
-        std::getline(pk, pub_key_line);
-        auto space = pub_key_line.find(' ');
-        if (space != std::string::npos) {
-          std::string key_type = pub_key_line.substr(0, space);
-          while (std::getline(ak, auth_line)) {
-            if (auth_line.find(key_type) != std::string::npos) {
-              key_authorized = true;
-              break;
-            }
-          }
-        }
-      }
+    // Validate SSH key exists（主用户自己的密钥路径，与项目挂载点无关）。
+    std::string ssh_key = config.ssh.key_path.string();
+    if (ssh_key.empty()) {
+      std::cerr << "error: no SSH key configured" << std::endl;
+      return 1;
     }
-
-    // Debug line for SSH troubleshooting (only when key not authorized).
-    // NOTE: only stat ai-user's ~/.ssh here (never bind-mount targets) —
-    // stat() on a stale BeeGFS bind mount hangs in D state (see note above).
-    if (!key_authorized) {
-      bool ssh_dir_exists = fs::exists(ssh_dir, ec) && !ec;
-      bool auth_keys_exists = fs::exists(auth_keys, ec) && !ec;
-      std::string ssh_dir_perms = "missing";
-      std::string auth_keys_perms = "missing";
-      if (ssh_dir_exists) {
-        auto st = fs::status(ssh_dir, ec);
-        if (!ec)
-          ssh_dir_perms = std::to_string(
-              static_cast<unsigned>(st.permissions() & fs::perms::all));
-      }
-      if (auth_keys_exists) {
-        auto st = fs::status(auth_keys, ec);
-        if (!ec)
-          auth_keys_perms = std::to_string(
-              static_cast<unsigned>(st.permissions() & fs::perms::all));
-      }
-      std::cerr << "debug=home=" << state->home_dir
-                << ",ssh_perms=" << ssh_dir_perms
-                << ",auth_perms=" << auth_keys_perms
-                << ",key_in_auth=" << (key_authorized ? "yes" : "no")
-                << std::endl;
+    std::error_code ec;
+    if (!fs::exists(ssh_key, ec) || ec) {
+      std::cerr << "error: SSH key missing: " << ssh_key << ". Run 'am update "
+                << target_str << "' first." << std::endl;
+      return 1;
     }
 
     // Known hosts file: use main user's ~/.ssh/known_hosts
@@ -2703,56 +2553,10 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose,
                                 known_hosts);
   }
 
-  // Fallback: detect AI user from path component name (legacy method)
-  std::string ai_user =
-      core::PathResolver::detect_ai_user_from_path(target, main_user, prefix);
-
-  if (!ai_user.empty()) {
-    // Legacy path-detected AI user: output JSON for shell to exec SSH
-    // (no .am_status file found, so we don't have enough info to exec ssh
-    // directly — shell must handle SSH execution)
-    std::string ssh_key = config.ssh.key_path.string();
-    std::string known_hosts =
-        (fs::path(utils::get_effective_home()) / ".ssh" / "known_hosts")
-            .string();
-
-    if (dry_run) {
-      // Legacy path: no .am_status, use main user's path for remote command
-      std::string escaped_path = target_str;
-      size_t esc_pos = 0;
-      while ((esc_pos = escaped_path.find('\'', esc_pos)) !=
-             std::string::npos) {
-        escaped_path.replace(esc_pos, 1, "'\\''");
-        esc_pos += 4;
-      }
-      std::string legacy_remote_cmd =
-          "git config --global --add safe.directory '";
-      legacy_remote_cmd += escaped_path;
-      legacy_remote_cmd += "' 2>/dev/null || true; cd '";
-      legacy_remote_cmd += escaped_path;
-      legacy_remote_cmd += "' && exec bash -l";
-
-      nlohmann::json j;
-      j["action"] = "ssh";
-      j["user"] = ai_user;
-      j["path"] = target_str;
-      j["remote_cmd"] = legacy_remote_cmd;
-      j["ssh_key"] = ssh_key;
-      j["known_hosts"] = known_hosts;
-      std::cout << j.dump() << std::endl;
-      return 0;
-    }
-
-    // Non-dry-run legacy: output key=value for backward compat
-    std::cout << "action=ssh" << std::endl;
-    std::cout << "user=" << ai_user << std::endl;
-    std::cout << "path=" << target_str << std::endl;
-    return 0;
-  }
-
-  // Local cd: output JSON decision to stdout.
-  // Shell function parses JSON and executes cd.
-  // No intermediate files, no /tmp/ operations, no stderr markers.
+  // 未命中任何 AI 项目：本地 cd。
+  // 不再做 detect_ai_user_from_path() 兜底 —— 它会对目标做 canonical/stat，
+  // 在 stale bind mount 上会挂死；AI home 与 legacy 布局的识别已在
+  // read_state_for_path_no_stat() 内以纯本机数据完成。
   {
     nlohmann::json j;
     j["action"] = "cd";
@@ -2910,8 +2714,11 @@ int cmd_force_destroy(const std::string &project_or_user, bool verbose) {
         utils::get_logger()->info(
             "cmd_force_destroy: using username '{}' from .am_status", username);
       } else if (!utils::validate_username(username)) {
-        std::string candidate = new_ai_username_for_project(*proj_opt);
-        if (ctx.user_mgr->user_exists(candidate)) {
+        // 用户名随机生成，只能由本机索引回查；旧路径哈希候选由
+        // ai_user_home_for_project 内部兜底。
+        const std::string candidate =
+            core::ai_user_home_for_project(*proj_opt).filename().string();
+        if (!candidate.empty() && ctx.user_mgr->user_exists(candidate)) {
           username = candidate;
         }
       }
@@ -3061,10 +2868,12 @@ int cmd_rm(const std::string &project_path, bool verbose) {
     utils::get_logger()->info("cmd_rm: using username '{}' from .am_status",
                               username);
   } else {
-    // No .am_status.  Prefer the current-layout name; fall back to the legacy
-    // name for projects created before the layout change.
-    std::string current_name = new_ai_username_for_project(proj);
-    if (ctx.user_mgr->user_exists(current_name)) {
+    // No .am_status.  Resolve the current-layout name from the local index
+    // (random hash), falling back to the legacy path-hash name for projects
+    // created before the layout change.
+    const fs::path current_home = core::ai_user_home_for_project(proj);
+    const std::string current_name = current_home.filename().string();
+    if (!current_name.empty() && ctx.user_mgr->user_exists(current_name)) {
       username = current_name;
     } else {
       auto derived = ctx.user_mgr->derive_username(proj.string());
@@ -3448,12 +3257,13 @@ int cmd_update(const std::string &path, [[maybe_unused]] bool verbose) {
     }
 
     // Current layout: the state file lives in /home/ai_<hash> and may be
-    // missing or corrupted independently of the project directory.  Rebuild
-    // it from the project path (the hash is deterministic).
+    // missing or corrupted independently of the project directory.  Rebuild it
+    // from the project path, resolving the username from the local index
+    // (random hash) with the legacy path-hash candidate as fallback.
     if (!state) {
-      std::string ai_username = new_ai_username_for_project(proj);
-      if (ctx.user_mgr->user_exists(ai_username)) {
-        fs::path home = core::ai_user_home_for_project(proj);
+      fs::path home = core::ai_user_home_for_project(proj);
+      std::string ai_username = home.filename().string();
+      if (!ai_username.empty() && ctx.user_mgr->user_exists(ai_username)) {
         std::string main_user = utils::get_effective_username();
         if (core::UserManager::rebuild_state(home, ai_username, main_user, proj,
                                              ctx.config.user.prefix)) {

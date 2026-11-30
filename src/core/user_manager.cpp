@@ -1,6 +1,7 @@
 #include "ai_mirror/core/user_manager.hpp"
 #include "ai_mirror/core/ai_user_hash.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
+#include "ai_mirror/core/ai_user_index.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/vfs_util.hpp"
 #include "ai_mirror/security/path_validator.hpp"
@@ -9,6 +10,7 @@
 #include "ai_mirror/utils/unique_fd.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
 #include <grp.h>
@@ -19,6 +21,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 #include <openssl/evp.h>
 
@@ -45,9 +48,40 @@ static bool is_new_ai_user_name(const std::string &name) {
          is_valid_ai_user_hash(name.substr(prefix.size()));
 }
 
-static std::string new_ai_username_for_path(const fs::path &canonical_path) {
-  return std::string(kAiUserHomePrefix) +
-         make_ai_user_hash(canonical_path.string());
+// 随机用户名：不依赖项目路径，保证多台服务器上同一项目得到不同账号。
+// 随机源失败或连续碰撞（122 位空间内几乎不可能）时返回空串，由调用方拒绝
+// 创建，绝不复用已存在的账号。
+static std::string new_random_ai_username() {
+  for (int attempt = 0; attempt < 32; ++attempt) {
+    const std::string hash = make_random_ai_user_hash();
+    if (hash.empty()) {
+      return {};
+    }
+    const std::string name = std::string(kAiUserHomePrefix) + hash;
+    if (getpwnam(name.c_str()) != nullptr) {
+      continue;
+    }
+    std::error_code ec;
+    if (fs::exists(fs::path(kAiUserHomeRoot) / name, ec) && !ec) {
+      continue;
+    }
+    return name;
+  }
+  return {};
+}
+
+// 登记 项目路径 → AI 用户名；用户输入路径与规范路径不一致时同时登记别名，
+// 使 am cd 可以用相对路径/尾斜杠形式命中（查找侧同样做词法规范化）。
+static void register_project_index(const fs::path &canonical_project,
+                                   const fs::path &input_project,
+                                   const std::string &username) {
+  ai_user_index_register(canonical_project.string(), username);
+  const std::string alias =
+      ai_user_index_normalize_path(input_project.string());
+  if (!alias.empty() &&
+      alias != ai_user_index_normalize_path(canonical_project.string())) {
+    ai_user_index_register(alias, username);
+  }
 }
 
 static nlohmann::ordered_json build_source_stat_json(const MountStatInfo &st) {
@@ -714,6 +748,9 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
                 ai_user_status_file(existing_home).string());
           }
         }
+        // 索引自愈：升级前创建的用户由路径哈希兜底找到，登记后 am cd 走
+        // 单文件索引（不再重复计算/回退）。
+        register_project_index(abs_proj, proj, state->username);
         return *state;
       }
       utils::get_logger()->warn(
@@ -734,13 +771,21 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
           "Recovered existing legacy user: {} (uid={}), wrote state file",
           existing->username, existing->uid);
       fix_home_dir_permissions(abs_proj, main_user);
+      register_project_index(abs_proj, proj, existing->username);
       return *existing;
     }
   }
 
-  // Current layout: deterministic ai_<hash> user, home /home/ai_<hash>.
-  std::string username = new_ai_username_for_path(abs_proj);
-  fs::path home_dir = ai_user_home_for_project(abs_proj);
+  // Current layout: random ai_<hash> user, home /home/ai_<hash>.  The hash is
+  // drawn from a CSPRNG so the same project path on different hosts gets
+  // different accounts; the path→user mapping is kept in ai_user_index.
+  std::string username = new_random_ai_username();
+  if (username.empty()) {
+    std::string err = "Failed to generate a unique AI user name";
+    utils::get_logger()->error("{}", err);
+    return {"", "", "", abs_proj.string(), "", 0, 0, false, err, {}};
+  }
+  fs::path home_dir = fs::path(kAiUserHomeRoot) / username;
   std::string path_hash = compute_path_hash(abs_proj);
   std::string project_path_str = abs_proj.string();
 
@@ -796,6 +841,7 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
         "User already exists: {} (uid={}), wrote state file", info->username,
         info->uid);
     fix_home_dir_permissions(home_dir, main_user);
+    register_project_index(abs_proj, proj, info->username);
     return *info;
   }
 
@@ -829,6 +875,7 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
                      new_gid,   true,
                      "",        {}};
     write_state_file(home_dir, created, main_user);
+    register_project_index(abs_proj, proj, username);
     utils::get_logger()->info("Created ai-user: {} (uid={})", username,
                               new_uid);
     return created;
@@ -842,6 +889,7 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
   info->path_hash = path_hash;
   info->home_dir = home_dir.string();
   write_state_file(home_dir, *info, main_user);
+  register_project_index(abs_proj, proj, username);
   utils::get_logger()->info("Created ai-user: {} (uid={})", username,
                             info->uid);
   return *info;
@@ -875,7 +923,14 @@ bool UserManager::remove_ai_user(const std::string &username, bool force) {
     return false;
   }
 
-  return execute_userdel(username, force);
+  if (!execute_userdel(username, force)) {
+    return false;
+  }
+  // 用户已删除：清理 项目路径 → 用户名 索引，避免 am cd 命中已不存在的账号。
+  if (!ai_user_index_unregister_user(username)) {
+    utils::get_logger()->debug("No index entries removed for {}", username);
+  }
+  return true;
 }
 
 std::optional<UserInfo>
@@ -940,22 +995,205 @@ UserManager::read_state_for_project(const fs::path &project_path,
   if (ec) {
     return std::nullopt;
   }
-  const fs::path home =
-      fs::path(home_root) /
-      ai_user_home_name(make_ai_user_hash(canonical.string()));
-  auto state = read_state_file(home);
-  if (!state) {
+  const std::string canonical_str = canonical.string();
+
+  // 1) 本机索引：新建用户的随机用户名只能由索引得到。
+  if (auto entry = ai_user_index_lookup(canonical_str)) {
+    auto state = read_state_file(fs::path(home_root) / entry->username);
+    if (state) {
+      apply_canonical_project_path(*state, canonical);
+      return state;
+    }
+  }
+
+  // 2) 旧路径哈希派生：升级前创建的 ai_<sha256(path)> 用户没有索引条目。
+  const fs::path legacy_home =
+      fs::path(home_root) / ai_user_home_name(make_ai_user_hash(canonical_str));
+  if (auto state = read_state_file(legacy_home)) {
+    apply_canonical_project_path(*state, canonical);
+    // 自愈：登记索引，后续 am cd/update 走单文件查找。
+    ai_user_index_register(canonical_str, state->username);
+    return state;
+  }
+
+  // 3) 索引与派生均未命中：扫描 home_root 下的 .am_status 反查项目路径。
+  //    仅在默认 /home 布局下兜底（测试注入的临时 home_root 不走扫描）。
+  if (home_root == fs::path(kAiUserHomeRoot)) {
+    if (auto entry = ai_user_index_scan(canonical_str, home_root)) {
+      auto state = read_state_file(fs::path(home_root) / entry->username);
+      if (state) {
+        apply_canonical_project_path(*state, canonical);
+        ai_user_index_register(canonical_str, entry->username);
+        return state;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<UserInfo>
+UserManager::read_state_for_path_no_stat(const fs::path &project_path) {
+  // `am cd` 专用：任何分支都不得 stat/open 目标项目路径（stale BeeGFS bind
+  // mount 上会进入不可中断 D 状态）。只访问本机索引、/home 下状态文件与
+  // /etc/passwd。
+  const std::string normalized =
+      ai_user_index_normalize_path(project_path.string());
+  if (normalized.empty()) {
     return std::nullopt;
   }
-  // The home was derived from `canonical`, so `canonical` is this project's
-  // path regardless of what the file stored.  State files written before
-  // project_path/path_hash were persisted leave those fields empty, and
-  // read_state_file backfills project_path from home_dir, which would make
-  // ai_user_access_path treat the project as homed inside the AI home and
-  // remap it (am cd ".", issue 2026-11-03).  Override with the authoritative
-  // path; the caller resolves the project, not the file.
-  apply_canonical_project_path(*state, canonical);
-  return state;
+
+  // 1) 索引命中：项目路径与用户名都由索引给出。
+  if (auto entry = ai_user_index_lookup(normalized)) {
+    if (auto state =
+            read_state_file(fs::path(kAiUserHomeRoot) / entry->username)) {
+      state->project_path = entry->project_path;
+      state->path_hash = compute_path_hash(fs::path(entry->project_path));
+      return state;
+    }
+    // 状态文件不可读时仍可用索引信息（SSH 目标与 home 已知），但不放行
+    // 归属校验：返回空让调用方走本地 cd，避免把项目误判成 AI 用户目录。
+    return std::nullopt;
+  }
+
+  // 2) 旧路径哈希派生（升级前用户）：只读 /home 下的状态文件。
+  const fs::path legacy_home = fs::path(kAiUserHomeRoot) /
+                               ai_user_home_name(make_ai_user_hash(normalized));
+  if (auto state = read_state_file(legacy_home)) {
+    if (state->project_path.empty()) {
+      state->project_path = normalized;
+    }
+    return state;
+  }
+
+  // 3) 不在此处扫描 /etc/passwd：legacy 布局由调用方用
+  //    find_legacy_ai_user_containing() 一次性处理，避免逐级祖先重复扫描。
+
+  // 4) 目标位于某个 AI 用户 home 内（/home/ai_<hash> 或其子目录）：状态文件
+  //    在 /home（本地盘），直接读取，不触碰项目挂载点。
+  for (fs::path cursor = project_path;
+       !cursor.empty() && cursor != "/" && cursor != fs::path(kAiUserHomeRoot);
+       cursor = cursor.parent_path()) {
+    if (is_ai_user_home(cursor)) {
+      if (auto state = read_state_file(cursor)) {
+        return state;
+      }
+      break;
+    }
+  }
+
+  return std::nullopt;
+}
+
+std::optional<UserInfo>
+UserManager::find_legacy_ai_user_containing(const fs::path &project_path) {
+  const std::string normalized =
+      ai_user_index_normalize_path(project_path.string());
+  if (normalized.empty()) {
+    return std::nullopt;
+  }
+
+  // 直接解析 /etc/passwd（本机小文件，几十微秒），避免 getpwent() 逐条走
+  // NSS 的开销（实测 598 条约 1ms，是 am cd 本地路径的主要耗时）。只按行做
+  // string_view 切分，匹配成功后才构造字符串，全程无逐行堆分配。legacy 用户
+  // 由 useradd 创建，必然在 /etc/passwd 中。
+  std::ifstream in("/etc/passwd");
+  if (!in) {
+    return std::nullopt;
+  }
+
+  std::optional<UserInfo> best;
+  std::size_t best_len = 0;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#') {
+      continue;
+    }
+    std::string_view view(line);
+    const auto f1 = view.find(':');
+    if (f1 == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view name = view.substr(0, f1);
+    const auto f2 = view.find(':', f1 + 1); // password
+    if (f2 == std::string_view::npos) {
+      continue;
+    }
+    const auto f3 = view.find(':', f2 + 1); // uid
+    if (f3 == std::string_view::npos) {
+      continue;
+    }
+    const auto f4 = view.find(':', f3 + 1); // gid
+    if (f4 == std::string_view::npos) {
+      continue;
+    }
+    const auto f5 = view.find(':', f4 + 1); // gecos
+    if (f5 == std::string_view::npos) {
+      continue;
+    }
+    const auto f6 = view.find(':', f5 + 1); // home
+    if (f6 == std::string_view::npos) {
+      continue;
+    }
+    const std::string_view home_view = view.substr(f5 + 1, f6 - f5 - 1);
+    if (home_view.empty() || home_view[0] != '/') {
+      continue;
+    }
+    if (name.size() < 8 || name.rfind('_') == std::string_view::npos) {
+      continue;
+    }
+    // legacy 名字结构：..._<6 位小写十六进制>。
+    const auto sep = name.rfind('_');
+    if (name.size() - sep - 1 != 6) {
+      continue;
+    }
+    bool hex = true;
+    for (std::size_t i = sep + 1; i < name.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(name[i]);
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+        hex = false;
+        break;
+      }
+    }
+    if (!hex) {
+      continue;
+    }
+    // 先做纯字符串的祖先判断（最便宜），只有 home 命中目标祖先的极少数
+    // 条目才继续做路径规范化 —— 本机 /etc/passwd 有 400 个 ..._<6hex> 账号，
+    // 若逐个构造 fs::path 会多耗 0.6ms。
+    const bool ancestor =
+        normalized == home_view ||
+        (normalized.size() > home_view.size() &&
+         normalized.compare(0, home_view.size(), home_view) == 0 &&
+         normalized[home_view.size()] == '/');
+    if (!ancestor) {
+      continue;
+    }
+    // 当前布局的 home 在 /home/ai_<hash>，不是项目目录。
+    const fs::path home_path{std::string(home_view)};
+    if (is_ai_user_home(home_path)) {
+      continue;
+    }
+    const std::string home_norm =
+        ai_user_index_normalize_path(std::string(home_view));
+    if (home_norm.empty()) {
+      continue;
+    }
+    if (home_norm.size() < best_len) {
+      continue; // 保留最深（最长 home）的匹配
+    }
+    UserInfo info;
+    info.username = std::string(name);
+    info.home_dir = std::string(home_view);
+    info.project_path = home_norm;
+    info.uid = static_cast<uid_t>(std::strtoul(
+        std::string(view.substr(f2 + 1, f3 - f2 - 1)).c_str(), nullptr, 10));
+    info.gid = static_cast<gid_t>(std::strtoul(
+        std::string(view.substr(f3 + 1, f4 - f3 - 1)).c_str(), nullptr, 10));
+    info.exists = true;
+    best = std::move(info);
+    best_len = home_norm.size();
+  }
+  return best;
 }
 
 void UserManager::apply_canonical_project_path(

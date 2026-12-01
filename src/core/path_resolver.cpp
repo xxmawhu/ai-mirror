@@ -76,6 +76,38 @@ fs::path PathResolver::resolve_lexical(const fs::path &p,
   return fs::path(normalized);
 }
 
+fs::path PathResolver::resolve_alias_prefix(const fs::path &p,
+                                            const fs::path &alias) {
+  // 平台工作区别名（/ai → /home/ai-workspace）是用户日常输入的路径形态，
+  // 而索引与状态文件按创建时的真实路径登记。只 readlink 别名本身（根目录
+  // 本地路径，无 stale mount 风险），不对目标做任何 stat。
+  const std::string path_str = p.lexically_normal().string();
+  const std::string alias_str = alias.lexically_normal().string();
+  if (alias_str.empty() || alias_str == "/") {
+    return p;
+  }
+  const bool under_alias =
+      path_str == alias_str ||
+      (path_str.size() > alias_str.size() &&
+       path_str.compare(0, alias_str.size(), alias_str) == 0 &&
+       path_str[alias_str.size()] == '/');
+  if (!under_alias) {
+    return p;
+  }
+
+  std::error_code ec;
+  const fs::path link = fs::read_symlink(alias, ec);
+  if (ec || link.empty()) {
+    return p;
+  }
+  const fs::path resolved =
+      link.is_absolute() ? link : alias.parent_path() / link;
+  if (path_str == alias_str) {
+    return resolved.lexically_normal();
+  }
+  return (resolved / path_str.substr(alias_str.size() + 1)).lexically_normal();
+}
+
 fs::path PathResolver::to_ai_user_path(const fs::path &main_path,
                                        const std::string &ai_user,
                                        const std::string &main_user,
@@ -147,7 +179,7 @@ fs::path PathResolver::ai_user_access_path(const fs::path &target,
 }
 
 std::string PathResolver::detect_owner_user(const fs::path &p) {
-  struct stat st{};
+  struct stat st = {};
   if (stat(p.c_str(), &st) != 0) {
     return "";
   }

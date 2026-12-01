@@ -2486,13 +2486,32 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
   // 下的 .am_status 与 /etc/passwd，绝不触碰目标挂载点，因此不存在 stat
   // 挂死风险。命中 AI 项目前不加载配置文件（load_default 会在 BeeGFS home
   // 上多次 stat + 解析 toml，实测 3.4ms，是本地 cd 的主要耗时）。
+  //
+  // 平台工作区别名（/ai → 真实目录）是用户日常输入的形态，而索引与状态文件
+  // 按创建时的真实路径登记；只按输入路径查找会全链 Miss，静默退化为本地 cd
+  // （用户看到「am cd 没有切换用户」）。两种形态都查，命中后统一用命中形态
+  // 做后续映射。
+  const fs::path alias_target =
+      core::PathResolver::resolve_alias_prefix(target, "/ai");
+  std::vector<fs::path> lookup_targets{target};
+  if (alias_target != target) {
+    lookup_targets.push_back(alias_target);
+  }
+
   std::optional<core::UserInfo> state;
-  for (fs::path probe = target;
-       !probe.empty() && probe != "/" && probe != "/home";
-       probe = probe.parent_path()) {
-    state = core::UserManager::read_state_for_path_no_stat(probe);
+  fs::path matched_target = target;
+  for (const auto &candidate : lookup_targets) {
     if (state) {
       break;
+    }
+    for (fs::path probe = candidate;
+         !probe.empty() && probe != "/" && probe != "/home";
+         probe = probe.parent_path()) {
+      state = core::UserManager::read_state_for_path_no_stat(probe);
+      if (state) {
+        matched_target = candidate;
+        break;
+      }
     }
   }
 
@@ -2501,8 +2520,14 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
   // （后者曾由读取项目目录内的 .am_status 命中，零 stat
   // 改造后必须靠名字结构）。
   if (!state) {
-    state =
-        core::UserManager::find_legacy_ai_user_containing(target, main_user);
+    for (const auto &candidate : lookup_targets) {
+      state = core::UserManager::find_legacy_ai_user_containing(candidate,
+                                                                main_user);
+      if (state) {
+        matched_target = candidate;
+        break;
+      }
+    }
   }
 
   if (state) {
@@ -2537,7 +2562,8 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
 
     // Convert main user's target path to the path the AI user can access.
     fs::path ai_user_target = core::PathResolver::ai_user_access_path(
-        target, state->project_path, state->home_dir, ai_user, main_user);
+        matched_target, state->project_path, state->home_dir, ai_user,
+        main_user);
     std::string ai_user_target_str = ai_user_target.string();
 
     // Build remote command for SSH interactive session

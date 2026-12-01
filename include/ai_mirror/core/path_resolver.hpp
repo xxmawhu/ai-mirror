@@ -19,6 +19,13 @@ public:
   /// @return 规范化绝对路径；输入为空或无法绝对化时返回空路径
   static fs::path resolve_lexical(const fs::path &p,
                                   const std::string &main_user = {});
+
+  /// 把平台别名前缀替换为软链接真实目标，只 readlink 别名本身。
+  /// @param p 已规范化的绝对路径
+  /// @param alias 平台别名绝对路径（如 /ai）
+  /// @return 命中别名前缀时返回真实路径，否则原样返回
+  static fs::path resolve_alias_prefix(const fs::path &p,
+                                       const fs::path &alias);
   static fs::path to_ai_user_path(const fs::path &main_path,
                                   const std::string &ai_user,
                                   const std::string &main_user,

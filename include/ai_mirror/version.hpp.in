@@ -8,7 +8,7 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
-// Last updated: 2026-12-01 (fix: am cd 解析 /ai 工作区别名后再查索引与状态)
+// Last updated: 2026-12-01 (注释: 别名说明不写真实路径; fix: am cd 解析 /ai 别名)
 
 #define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@

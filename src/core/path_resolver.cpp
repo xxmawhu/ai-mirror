@@ -78,9 +78,9 @@ fs::path PathResolver::resolve_lexical(const fs::path &p,
 
 fs::path PathResolver::resolve_alias_prefix(const fs::path &p,
                                             const fs::path &alias) {
-  // 平台工作区别名（/ai → /home/ai-workspace）是用户日常输入的路径形态，
-  // 而索引与状态文件按创建时的真实路径登记。只 readlink 别名本身（根目录
-  // 本地路径，无 stale mount 风险），不对目标做任何 stat。
+  // 平台工作区别名 /ai 是用户日常输入的路径形态，而索引与状态文件按创建时
+  // 的真实路径登记。只 readlink 别名本身（根目录本地路径，无 stale mount
+  // 风险），不对目标做任何 stat。
   const std::string path_str = p.lexically_normal().string();
   const std::string alias_str = alias.lexically_normal().string();
   if (alias_str.empty() || alias_str == "/") {

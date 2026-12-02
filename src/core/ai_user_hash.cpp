@@ -35,6 +35,22 @@ std::array<unsigned char, kSha256Bytes> sha256_digest(std::string_view input,
 
 } // namespace
 
+std::string sha256_hex(std::string_view input) {
+  bool digest_ok = false;
+  const auto digest = sha256_digest(input, digest_ok);
+  if (!digest_ok) {
+    return {};
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(kSha256Bytes * 2);
+  for (unsigned char byte : digest) {
+    out.push_back(kHex[byte >> 4]);
+    out.push_back(kHex[byte & 0x0F]);
+  }
+  return out;
+}
+
 std::string make_ai_user_hash(std::string_view seed) {
   bool digest_ok = false;
   const auto digest = sha256_digest(seed, digest_ok);

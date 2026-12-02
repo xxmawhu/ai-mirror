@@ -4,6 +4,7 @@
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/linger.hpp"
+#include "ai_mirror/core/path_key.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
 #include "ai_mirror/core/ssh_manager.hpp"
 #include "ai_mirror/core/user_manager.hpp"
@@ -1167,7 +1168,7 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
       // project.  Hand the project tree to the AI user; the main user keeps
       // write access through the shared group and the setgid directories set
       // by grant_write_access().
-      if (fs::path(home_dir).lexically_normal() != proj.lexically_normal()) {
+      if (core::path_key(fs::path(home_dir)) != core::path_key(proj)) {
         if (safe_chown_path(proj, username)) {
           fixes++;
           utils::get_logger()->info("Chowned project tree to {}: {}", username,
@@ -2369,27 +2370,22 @@ int cmd_mv(const std::string &src, const std::string &dst, bool verbose) {
   return 0;
 }
 
+// 远端命令唯一构造入口：git safe.directory + cd + 交互 shell。
+// 决策输出（_am_remote_cmd）与实际 execv 必须用同一字符串，否则 shell 侧
+// eval 的命令与直接执行路径会分叉。单引号转义统一走 utils::shell_escape。
+static std::string build_remote_cmd(const std::string &target_path) {
+  const std::string quoted = utils::shell_escape(target_path);
+  return "git config --global --add safe.directory " + quoted +
+         " 2>/dev/null || true; cd " + quoted + " && exec bash -l";
+}
+
 // Execute ssh in a forked child process, connecting stdin/stdout/stderr
 // directly to the terminal. This replaces the old am.sh ssh -tt wrapper.
 static int exec_ssh_interactive(const std::string &ai_user,
                                 const std::string &target_path,
                                 const std::string &ssh_key,
                                 const std::string &known_hosts) {
-  std::string escaped_path = target_path;
-  // Escape single quotes for the remote command
-  // Replace ' with '\''
-  size_t pos = 0;
-  while ((pos = escaped_path.find('\'', pos)) != std::string::npos) {
-    escaped_path.replace(pos, 1, "'\\''");
-    pos += 4;
-  }
-
-  // Remote command: configure git safe.directory, cd, then interactive shell
-  std::string remote_cmd = "git config --global --add safe.directory '";
-  remote_cmd += escaped_path;
-  remote_cmd += "' 2>/dev/null || true; cd '";
-  remote_cmd += escaped_path;
-  remote_cmd += "' && exec bash -l";
+  const std::string remote_cmd = build_remote_cmd(target_path);
 
   std::string host = ai_user + "@localhost";
 
@@ -2487,31 +2483,35 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
   // 挂死风险。命中 AI 项目前不加载配置文件（load_default 会在 BeeGFS home
   // 上多次 stat + 解析 toml，实测 3.4ms，是本地 cd 的主要耗时）。
   //
-  // 平台工作区别名（/ai → 真实目录）是用户日常输入的形态，而索引与状态文件
-  // 按创建时的真实路径登记；只按输入路径查找会全链 Miss，静默退化为本地 cd
+  // 平台工作区别名（kWorkspaceAlias，用户日常输入形态）与索引/状态登记的
+  // 真实路径可能不同；只按输入路径查找会全链 Miss，静默退化为本地 cd
   // （用户看到「am cd 没有切换用户」）。两种形态都查，命中后统一用命中形态
   // 做后续映射。
   const fs::path alias_target =
-      core::PathResolver::resolve_alias_prefix(target, "/ai");
+      core::PathResolver::resolve_alias_prefix(target, core::kWorkspaceAlias);
   std::vector<fs::path> lookup_targets{target};
   if (alias_target != target) {
     lookup_targets.push_back(alias_target);
   }
 
-  std::optional<core::UserInfo> state;
-  fs::path matched_target = target;
-  for (const auto &candidate : lookup_targets) {
-    if (state) {
-      break;
-    }
+  auto find_state_in_ancestors = [](const fs::path &candidate) {
     for (fs::path probe = candidate;
          !probe.empty() && probe != "/" && probe != "/home";
          probe = probe.parent_path()) {
-      state = core::UserManager::read_state_for_path_no_stat(probe);
-      if (state) {
-        matched_target = candidate;
-        break;
+      if (auto hit = core::UserManager::read_state_for_path_no_stat(probe)) {
+        return hit;
       }
+    }
+    return std::optional<core::UserInfo>{};
+  };
+
+  std::optional<core::UserInfo> state;
+  fs::path matched_target = target;
+  for (const auto &candidate : lookup_targets) {
+    if (auto hit = find_state_in_ancestors(candidate)) {
+      state = std::move(hit);
+      matched_target = candidate;
+      break;
     }
   }
 
@@ -2521,9 +2521,9 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
   // 改造后必须靠名字结构）。
   if (!state) {
     for (const auto &candidate : lookup_targets) {
-      state = core::UserManager::find_legacy_ai_user_containing(candidate,
-                                                                main_user);
-      if (state) {
+      if (auto hit = core::UserManager::find_legacy_ai_user_containing(
+              candidate, main_user)) {
+        state = std::move(hit);
         matched_target = candidate;
         break;
       }
@@ -2566,20 +2566,9 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
         main_user);
     std::string ai_user_target_str = ai_user_target.string();
 
-    // Build remote command for SSH interactive session
-    // Configure git safe.directory, cd to target path, then start login shell
-    std::string escaped_ai_path = ai_user_target_str;
-    size_t esc_pos = 0;
-    while ((esc_pos = escaped_ai_path.find('\'', esc_pos)) !=
-           std::string::npos) {
-      escaped_ai_path.replace(esc_pos, 1, "'\\''");
-      esc_pos += 4;
-    }
-    std::string remote_cmd = "git config --global --add safe.directory '";
-    remote_cmd += escaped_ai_path;
-    remote_cmd += "' 2>/dev/null || true; cd '";
-    remote_cmd += escaped_ai_path;
-    remote_cmd += "' && exec bash -l";
+    // 远端命令与 exec_ssh_interactive 共用 build_remote_cmd()，保证
+    // _am_remote_cmd 与实际执行完全一致。
+    const std::string remote_cmd = build_remote_cmd(ai_user_target_str);
 
     // Dry-run / shell mode: output decision to stdout, do not exec SSH
     if (dry_run || shell_output) {
@@ -3035,7 +3024,7 @@ int cmd_rm(const std::string &project_path, bool verbose) {
   // project directory as the home; never delete it (it holds user output).
   utils::get_logger()->info("Step 5: Cleaning up ai-user home: {}",
                             ai_home.string());
-  if (ai_home.lexically_normal() == proj.lexically_normal()) {
+  if (core::path_key(ai_home) == core::path_key(proj)) {
     utils::get_logger()->info(
         "Legacy layout (home == project), keeping project directory {}",
         proj.string());

@@ -14,49 +14,21 @@
 #include "ai_mirror/core/ai_user_index.hpp"
 
 #include "ai_mirror/core/ai_user_hash.hpp"
+#include "ai_mirror/core/ai_user_home.hpp"
+#include "ai_mirror/core/path_key.hpp"
 #include "ai_mirror/utils/logger.hpp"
 #include "ai_mirror/utils/unique_fd.hpp"
 
 #include <algorithm>
-#include <array>
 #include <fcntl.h>
 #include <nlohmann/json.hpp>
 #include <unistd.h>
 #include <vector>
 
-#include <openssl/evp.h>
-
 namespace ai_mirror::core {
 namespace {
 
 constexpr std::size_t kMaxIndexFileSize = 64 * 1024;
-
-std::string sha256_hex(std::string_view input) {
-  unsigned char digest[32];
-  unsigned int digest_len = 0;
-  const char *data = input.empty() ? "" : input.data();
-  if (EVP_Digest(data, input.size(), digest, &digest_len, EVP_sha256(),
-                 nullptr) != 1 ||
-      digest_len != 32) {
-    return {};
-  }
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(64);
-  for (unsigned char byte : digest) {
-    out.push_back(kHex[byte >> 4]);
-    out.push_back(kHex[byte & 0x0f]);
-  }
-  return out;
-}
-
-// 只接受 "ai_" + 12 位小写 base36，拒绝被篡改的索引条目。
-bool is_ai_username(std::string_view name) {
-  constexpr std::string_view kPrefix = "ai_";
-  return name.size() == kPrefix.size() + kAiUserHashLength &&
-         name.compare(0, kPrefix.size(), kPrefix) == 0 &&
-         is_valid_ai_user_hash(name.substr(kPrefix.size()));
-}
 
 std::optional<std::string> read_small_file(const fs::path &path) {
   utils::unique_fd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
@@ -149,15 +121,8 @@ bool write_entry_file(const fs::path &file, const std::string &content) {
 fs::path ai_user_index_root() { return fs::path(kAiUserIndexRoot); }
 
 std::string ai_user_index_normalize_path(std::string_view path) {
-  if (path.empty()) {
-    return {};
-  }
-  std::string normalized =
-      fs::path(std::string(path)).lexically_normal().string();
-  while (normalized.size() > 1 && normalized.back() == '/') {
-    normalized.pop_back();
-  }
-  return normalized;
+  // 路径键唯一入口：词法规范化 + 去尾斜杠（见 path_key.hpp）。
+  return path_key(fs::path(std::string(path)));
 }
 
 std::optional<AiUserIndexEntry>

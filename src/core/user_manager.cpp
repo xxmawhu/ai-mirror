@@ -14,7 +14,6 @@
 #include <fcntl.h>
 #include <fstream>
 #include <grp.h>
-#include <iomanip>
 #include <nlohmann/json.hpp>
 #include <pwd.h>
 #include <sstream>
@@ -23,29 +22,12 @@
 #include <unistd.h>
 #include <vector>
 
-#include <openssl/evp.h>
-
 namespace ai_mirror::core {
 
-static std::string sha256_hex(const std::string &input) {
-  unsigned char hash[32];
-  unsigned int hash_len = 0;
-  EVP_Digest(input.c_str(), input.size(), hash, &hash_len, EVP_sha256(),
-             nullptr);
-  std::ostringstream oss;
-  for (unsigned int i = 0; i < hash_len; ++i) {
-    oss << std::hex << std::setfill('0') << std::setw(2)
-        << static_cast<int>(hash[i]);
-  }
-  return oss.str();
-}
-
-// Current layout user name: "ai_" + 12 base36 chars.
-static bool is_new_ai_user_name(const std::string &name) {
-  const std::string prefix(kAiUserHomePrefix);
-  return name.size() == prefix.size() + kAiUserHashLength &&
-         name.compare(0, prefix.size(), prefix) == 0 &&
-         is_valid_ai_user_hash(name.substr(prefix.size()));
+// 6 位路径哈希（legacy 命名与状态校验用）唯一实现：sha256_hex 取前 6 位。
+// 曾有三处自行 .substr(0, 6)，成员 compute_path_hash() 亦委托此处。
+static std::string short_path_hash(const fs::path &path) {
+  return sha256_hex(path.string()).substr(0, 6);
 }
 
 // 随机用户名：不依赖项目路径，保证多台服务器上同一项目得到不同账号。
@@ -379,7 +361,7 @@ static std::optional<UserInfo> read_state_file(const fs::path &home_dir) {
   // empty. This handles cases where username suffix is not exactly 6 chars
   // (e.g., new-style usernames with different formats).
   if (info.path_hash.empty() && !info.project_path.empty()) {
-    info.path_hash = sha256_hex(info.project_path).substr(0, 6);
+    info.path_hash = short_path_hash(fs::path(info.project_path));
     utils::get_logger()->debug("Computed path_hash '{}' from project_path '{}'",
                                info.path_hash, info.project_path);
   }
@@ -443,7 +425,7 @@ static unsigned int compute_next_seq(uid_t base_uid) {
 }
 
 std::string UserManager::compute_path_hash(const fs::path &canonical_path) {
-  return sha256_hex(canonical_path.string()).substr(0, 6);
+  return short_path_hash(canonical_path);
 }
 
 UserManager::UserManager(const std::string &prefix,
@@ -462,7 +444,7 @@ UserManager::compute_username(const fs::path &project_path) const {
   }
 
   // Compute SHA256 hash of canonical path, take first 6 hex chars
-  std::string path_hash = sha256_hex(canonical_path.string()).substr(0, 6);
+  std::string path_hash = short_path_hash(canonical_path);
 
   // Username format: prefix + effective_user + "_" + path_hash[:6]
   std::string username =
@@ -909,7 +891,7 @@ bool UserManager::remove_ai_user(const std::string &username, bool force) {
   std::string prefix_check = prefix_ + effective_user + "_";
   bool legacy_match = username.length() > prefix_check.length() &&
                       username.substr(0, prefix_check.length()) == prefix_check;
-  bool new_match = is_new_ai_user_name(username);
+  bool new_match = is_ai_username(username);
   if (new_match) {
     // The ai_<hash> name carries no owner; require the state file to record
     // the calling user as the owner.
@@ -1189,6 +1171,8 @@ UserManager::find_legacy_ai_user_containing(const fs::path &project_path,
     // 先做纯字符串的祖先判断（最便宜），只有 home 命中目标祖先的极少数
     // 条目才继续做路径规范化 —— 本机 /etc/passwd 有 400 个 ..._<6hex> 账号，
     // 若逐个构造 fs::path 会多耗 0.6ms。
+    // 该判定与 path_is_under() 同语义，此处刻意手写：本函数在热路径上遍历
+    // 全部账号，不能为每个账号构造 fs::path（实测 +0.6ms/次 cd）。
     const bool ancestor =
         normalized == home_view ||
         (normalized.size() > home_view.size() &&
@@ -1284,7 +1268,7 @@ bool UserManager::is_ai_user_of(const std::string &username,
     return true;
   }
 
-  if (!is_new_ai_user_name(username)) {
+  if (!is_ai_username(username)) {
     return false;
   }
   // ai_<hash> has no owner in the name: ownership comes from .am_status.
@@ -1311,7 +1295,7 @@ bool UserManager::update_state_mounts(const std::string &username,
     // reconstructed here; `am update <project>` performs it with the CLI
     // arguments.
     std::string main_user;
-    if (is_new_ai_user_name(username)) {
+    if (is_ai_username(username)) {
       utils::get_logger()->warn(
           "update_state_mounts: ai_<hash> state is unrecoverable from name "
           "alone, run 'am update <project>' to rebuild: {}",

@@ -12,6 +12,11 @@ inline constexpr std::size_t kAiUserHashLength = 12;
 inline constexpr std::string_view kAiUserHashAlphabet =
     "0123456789abcdefghijklmnopqrstuvwxyz";
 
+/// SHA-256 十六进制摘要（小写，64 字符）。
+/// @param input 待哈希字节串
+/// @return 64 位小写十六进制串；SHA-256 不可用时返回空串
+std::string sha256_hex(std::string_view input);
+
 /// 由种子生成 AI 用户哈希：SHA-256 后按 base36 截取 kAiUserHashLength 位。
 /// 旧布局（2026-11 前创建的用户）用项目路径作种子，保留该函数仅用于
 /// 兼容查找；新建用户一律使用 make_random_ai_user_hash()。

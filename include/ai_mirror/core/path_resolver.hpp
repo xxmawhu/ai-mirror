@@ -8,6 +8,10 @@ namespace fs = std::filesystem;
 
 namespace ai_mirror::core {
 
+/// 平台工作区别名：用户日常输入的路径形态，指向真实工作区目录。
+/// 只允许这一处定义；查找侧用 resolve_alias_prefix 解析后再比较。
+inline constexpr const char *kWorkspaceAlias = "/ai";
+
 class PathResolver {
 public:
   static std::optional<fs::path> resolve(const fs::path &p);
@@ -48,8 +52,6 @@ public:
                                               const std::string &main_user,
                                               const std::string &prefix);
   static std::optional<fs::path> find_project_root(const fs::path &p);
-  static bool is_under_project(const fs::path &path,
-                               const fs::path &project_root);
 };
 
 } // namespace ai_mirror::core

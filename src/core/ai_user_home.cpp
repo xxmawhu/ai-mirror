@@ -38,15 +38,20 @@ bool is_ai_user_home(const fs::path &path) {
   return is_valid_ai_user_hash(ai_user_hash_from_home(path));
 }
 
+bool is_ai_username(std::string_view name) {
+  if (name.size() != kAiUserHomePrefix.size() + kAiUserHashLength ||
+      name.compare(0, kAiUserHomePrefix.size(), kAiUserHomePrefix) != 0) {
+    return false;
+  }
+  return is_valid_ai_user_hash(name.substr(kAiUserHomePrefix.size()));
+}
+
 std::string ai_user_hash_from_home(const fs::path &path) {
   const std::string name = path.filename().string();
-  const std::string prefix(kAiUserHomePrefix);
-  if (name.size() != prefix.size() + kAiUserHashLength ||
-      name.compare(0, prefix.size(), prefix) != 0) {
+  if (!is_ai_username(name)) {
     return "";
   }
-  const std::string hash = name.substr(prefix.size());
-  return is_valid_ai_user_hash(hash) ? hash : "";
+  return name.substr(kAiUserHomePrefix.size());
 }
 
 fs::path ai_user_status_file(const fs::path &home_dir) {

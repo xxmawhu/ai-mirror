@@ -1,4 +1,5 @@
 #include "ai_mirror/core/config.hpp"
+#include "ai_mirror/core/path_key.hpp"
 #include "ai_mirror/security/path_validator.hpp"
 #include "ai_mirror/utils/logger.hpp"
 #include "ai_mirror/utils/shell.hpp"
@@ -25,6 +26,22 @@ static fs::path detect_existing_ssh_key(const fs::path &ssh_dir) {
     }
   }
   return {};
+}
+
+// SSH 登录 key 默认值唯一入口：优先已存在的标准 key，否则用 ai-mirror。
+// 曾有三处各自展开同一段回退逻辑（load 的 key_path 分支、load_default 的
+// 安全校验失败分支与无配置文件分支），任一处改动都会让行为分叉。
+static void apply_default_ssh_key(Config &config) {
+  fs::path ssh_dir = fs::path(utils::get_effective_home()) / ".ssh";
+  fs::path detected = detect_existing_ssh_key(ssh_dir);
+  if (!detected.empty()) {
+    config.ssh.key_path = detected;
+    utils::get_logger()->debug("Auto-detected SSH key: {}", detected.string());
+    return;
+  }
+  config.ssh.key_path = ssh_dir / "ai-mirror";
+  utils::get_logger()->info("No standard SSH key found, will use: {}",
+                            config.ssh.key_path.string());
 }
 
 static bool validate_config_file_security(const fs::path &p) {
@@ -131,20 +148,12 @@ fs::path ConfigParser::expand_path(const std::string &path) {
 
 std::vector<Config::MountSpec> Config::mount_specs() const {
   std::vector<MountSpec> specs;
-  // lexically_normal() keeps a trailing slash for directories, which would
-  // make "/data/x/" and "/data/x" look like different mounts; strip it so the
-  // dedupe is path-stable.
-  auto normalize = [](const fs::path &p) {
-    std::string key = p.lexically_normal().string();
-    while (key.size() > 1 && key.back() == '/') {
-      key.pop_back();
-    }
-    return key;
-  };
-  auto upsert = [&specs, &normalize](const fs::path &p, bool read_only) {
-    const std::string key = normalize(p);
+  // 挂载去重按 path_key() 归一（去尾斜杠），否则 "/data/x/" 与 "/data/x"
+  // 会被当成两个挂载。路径键实现见 path_key.hpp，不在此处重复。
+  auto upsert = [&specs](const fs::path &p, bool read_only) {
+    const std::string key = path_key(p);
     for (auto &spec : specs) {
-      if (normalize(spec.path) == key) {
+      if (path_key(spec.path) == key) {
         // 同一路径同时出现在两个列表时按可写处理（显式可写优先）
         if (!read_only) {
           spec.read_only = false;
@@ -254,18 +263,7 @@ Config ConfigParser::load(const fs::path &config_path) {
           config.ssh.key_path =
               expand_path(toml::get<std::string>(ssh["key_path"]));
         } else {
-          // Auto-detect: prefer existing standard key, fallback to ai-mirror
-          fs::path ssh_dir = fs::path(utils::get_effective_home()) / ".ssh";
-          fs::path detected = detect_existing_ssh_key(ssh_dir);
-          if (!detected.empty()) {
-            config.ssh.key_path = detected;
-            utils::get_logger()->debug("Auto-detected SSH key: {}",
-                                       detected.string());
-          } else {
-            config.ssh.key_path = ssh_dir / "ai-mirror";
-            utils::get_logger()->info("No standard SSH key found, will use: {}",
-                                      config.ssh.key_path.string());
-          }
+          apply_default_ssh_key(config);
         }
         if (ssh.as_table().contains("ai_default_key")) {
           config.ssh.ai_default_key =
@@ -386,10 +384,7 @@ Config ConfigParser::load_default() {
           "Config file security validation failed, using defaults");
       Config config;
       config.config_path = default_path;
-      fs::path ssh_dir = fs::path(utils::get_effective_home()) / ".ssh";
-      fs::path detected = detect_existing_ssh_key(ssh_dir);
-      config.ssh.key_path =
-          detected.empty() ? (ssh_dir / "ai-mirror") : detected;
+      apply_default_ssh_key(config);
       config.loaded = false;
       return config;
     }
@@ -398,11 +393,7 @@ Config ConfigParser::load_default() {
 
   Config config;
   config.config_path = default_path;
-  {
-    fs::path ssh_dir = fs::path(utils::get_effective_home()) / ".ssh";
-    fs::path detected = detect_existing_ssh_key(ssh_dir);
-    config.ssh.key_path = detected.empty() ? (ssh_dir / "ai-mirror") : detected;
-  }
+  apply_default_ssh_key(config);
   config.loaded = false;
 
   return config;

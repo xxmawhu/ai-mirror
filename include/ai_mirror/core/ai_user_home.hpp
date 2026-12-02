@@ -36,6 +36,11 @@ fs::path ai_user_home_for_project(const fs::path &canonical_project_path);
 /// @return 是 AI 用户 home 时为 true
 bool is_ai_user_home(const fs::path &path);
 
+/// 判断用户名是否为当前布局的 AI 用户名（ai_ + 12 位小写 base36）。
+/// @param name 待校验用户名
+/// @return 合法时为 true
+bool is_ai_username(std::string_view name);
+
 /// 从 AI 用户 home 路径提取哈希。
 /// @param path 待解析路径
 /// @return 合法时返回哈希，否则返回空串

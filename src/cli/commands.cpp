@@ -2440,6 +2440,13 @@ static void print_shell_decision(const nlohmann::json &j) {
   const std::string action = j.value("action", "");
   std::cout << "_am_action=" << utils::shell_escape(action) << "\n";
   std::cout << "_am_path=" << utils::shell_escape(j.value("path", "")) << "\n";
+  // 诊断字段：只在决策为本地 cd 且有可疑情况（平台工作区别名路径未映射到
+  // AI 用户）时出现。旧 shell 函数会忽略该字段；新函数把它打印到 stderr，
+  // 让「没有切换用户」不再与「切换成功的静默远端会话」难以区分。
+  const std::string note = j.value("note", "");
+  if (!note.empty()) {
+    std::cout << "_am_note=" << utils::shell_escape(note) << "\n";
+  }
   if (action == "ssh") {
     std::cout << "_am_user=" << utils::shell_escape(j.value("user", ""))
               << "\n";
@@ -2450,6 +2457,25 @@ static void print_shell_decision(const nlohmann::json &j) {
     std::cout << "_am_remote_cmd="
               << utils::shell_escape(j.value("remote_cmd", "")) << "\n";
   }
+}
+
+// 目标是否位于平台工作区别名（/ai，或该别名的真实路径）之下。
+// 只 lstat 别名本身（根目录下的本地软链接），不 stat 目标：stale bind mount
+// 上的 stat 会进入不可中断 D 状态（issue 2026-06-23-stale-mount-d-state）。
+static bool path_under_workspace_alias(const fs::path &target) {
+  const fs::path alias(core::kWorkspaceAlias);
+  if (core::path_is_under(target, alias)) {
+    return true;
+  }
+  std::error_code ec;
+  fs::path real = fs::read_symlink(alias, ec);
+  if (ec || real.empty()) {
+    return false;
+  }
+  if (real.is_relative()) {
+    real = fs::path("/") / real;
+  }
+  return core::path_is_under(target, real);
 }
 
 int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
@@ -2603,6 +2629,14 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
     nlohmann::json j;
     j["action"] = "cd";
     j["path"] = target_str;
+    // 「没有切换用户」此前是完全静默的：本地 cd 与切换成功在终端上无法区分，
+    // 用户只能重复报告同一个现象（2026-12-01/02 连续三次）。平台工作区别名
+    // /ai 之下的路径未映射到 AI 用户时，把原因写入 note，由 shell 函数打到
+    // stderr；别名之外（普通目录）保持静默，避免污染日常 cd。
+    if (path_under_workspace_alias(target)) {
+      j["note"] = "no AI user is mapped to " + target_str + "; staying as '" +
+                  main_user + "' with a local cd";
+    }
     if (shell_output) {
       print_shell_decision(j);
     } else {
@@ -3785,7 +3819,7 @@ _am() {
 	if [[ "$1" == "cd" ]]; then
 		# Phase 1+2: 一次调用拿到 shell 赋值并直接 eval（不启动解释器、无临时文件）。
 		# 二进制用单引号转义所有值，路径含空格/引号也安全。
-		local _am_action _am_path _am_user _am_ssh_key _am_known_hosts _am_remote_cmd
+		local _am_action _am_path _am_user _am_ssh_key _am_known_hosts _am_remote_cmd _am_note
 		local _am_shell_out
 		_am_shell_out=$("$_am_real_bin" "$@" --dry-run --shell 2>/dev/null)
 		local ret=$?
@@ -3798,6 +3832,9 @@ _am() {
 		eval "$_am_shell_out"
 
 	if [[ "$_am_action" == "cd" ]]; then
+			# 未切换身份时的诊断（仅工作区别名路径未映射到 AI 用户时出现）：
+			# 静默本地 cd 无法与切换成功区分，必须让用户看到原因。
+			[[ -n "$_am_note" ]] && echo "[am] $_am_note" >&2
 			builtin cd "$_am_path" 2>/dev/null
 			return 0
 		elif [[ "$_am_action" == "ssh" ]]; then

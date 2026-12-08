@@ -228,6 +228,7 @@ Config ConfigParser::load(const fs::path &config_path) {
         try {
           auto paths = toml::get<std::vector<std::string>>(mount["paths"]);
           for (const auto &p : paths) {
+            config.mount.raw_paths.push_back(p);
             config.mount.paths.push_back(expand_path(p));
           }
         } catch (const std::exception &e) {
@@ -242,6 +243,7 @@ Config ConfigParser::load(const fs::path &config_path) {
           auto write_paths =
               toml::get<std::vector<std::string>>(mount["write_paths"]);
           for (const auto &p : write_paths) {
+            config.mount.raw_write_paths.push_back(p);
             config.mount.write_paths.push_back(expand_path(p));
           }
         } catch (const std::exception &e) {

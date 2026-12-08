@@ -29,6 +29,11 @@ struct Config {
   struct MountConfig {
     std::vector<fs::path> paths;       // 只读挂载列表
     std::vector<fs::path> write_paths; // 可读可写挂载列表
+    // 配置文件中的原始字符串（未做 ~ 展开）。root 进程（systemd 下的
+    // am-mount-watch）用 get_effective_home() 展开 "~" 会得到 /root，
+    // 必须保留原文才能按「主用户 home」重新展开。
+    std::vector<std::string> raw_paths;
+    std::vector<std::string> raw_write_paths;
   } mount;
 
   struct SSHConfig {

@@ -20,9 +20,11 @@
 //   1 — one or more stale mounts were detected and cleaned
 //   2 — (reserved)
 //
-// Usage: am-mount-watch [--verbose] [--all]
+// Usage: am-mount-watch [--verbose] [--all] [--dry-run]
 //   --verbose  per-path drift details
 //   --all      disable sharding (scan every AI user in one cycle)
+//   --dry-run  report planned repairs only; no mount/umount/ACL/group change
+//              (allowed for non-root, used for verification)
 
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/config.hpp"
@@ -31,6 +33,7 @@
 #include "ai_mirror/core/path_resolver.hpp"
 #include "ai_mirror/core/user_manager.hpp"
 #include "ai_mirror/core/vfs_util.hpp"
+#include "ai_mirror/core/mountinfo.hpp"
 #include "ai_mirror/daemon/mount_cleaner.hpp"
 #include "ai_mirror/utils/logger.hpp"
 #include "ai_mirror/utils/shell.hpp"
@@ -62,38 +65,60 @@ using namespace std::chrono_literals;
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Safely remount a stale bind mount.
-/// 1. Lazy umount (detaches from namespace, keeps alive for open fds)
-/// 2. Bind mount with current source
-/// Returns true on success.
-///
-/// Safe under all conditions:
-/// - Lazy umount never blocks and never fails on stale mounts (kernel drops
-///   the mount reference, old inode kept alive for processes with open fds)
-/// - New bind mount creates a fresh mapping to the current source inode
-/// - Processes with old fds continue accessing old data (standard Linux
-///   lazy-umount semantics, no data-loss risk)
-static bool safe_remount(const fs::path &source, const fs::path &target,
-                         bool read_only) {
+/// 只读演练模式：只报告将要执行的动作，不触碰内核挂载表。
+/// 非 root 也可运行（系统巡检本身需要 root，dry-run 用于验收与回归）。
+static bool g_dry_run = false;
+
+/// Refresh .am_status after a repair.  No-op in dry-run mode (writing state
+/// is a side effect; dry-run must leave the system untouched).
+static bool persist_state(const std::string &username, const fs::path &home_dir,
+                          const std::string &prefix) {
+  if (g_dry_run) {
+    utils::get_logger()->info("[dry-run] would refresh .am_status for {}",
+                              username);
+    return true;
+  }
+  return persist_state(username, home_dir, prefix);
+}
+
+/// Lazy detach one mount layer.  Returns true when the mount is gone
+/// afterwards (including the already-gone case).
+static bool do_umount(const fs::path &target) {
   auto logger = utils::get_logger();
-  // Step 1: Lazy umount — detach stale mount from namespace.
-  // Even if this fails (e.g. mount already gone), we still try bind.
+  if (g_dry_run) {
+    logger->info("[dry-run] umount -l {}", target.string());
+    return true;
+  }
   auto umount = utils::exec_safe({"umount", "-l", target.string()});
   if (umount.exit_code != 0) {
     // [防御] umount -l 失败可能是 mount 已不存在，不影响后续 bind
     logger->warn("  lazy umount failed (mount may already be gone): {}",
                  umount.stderr_output);
+    return false;
+  }
+  return true;
+}
+
+/// Bind `source` onto `target` and restore the configured mode.
+/// The caller is responsible for removing the old layer first — layering a
+/// bind on top of an existing one is what produced 58 redundant layers on
+/// 98.7 (see plan/20261208_mount-overload.md P0-4).
+static bool do_bind_mount(const fs::path &source, const fs::path &target,
+                          bool read_only) {
+  auto logger = utils::get_logger();
+  if (g_dry_run) {
+    logger->info("[dry-run] mount --bind {} -> {}{}", source.string(),
+                 target.string(), read_only ? " (ro)" : " (rw)");
+    return true;
   }
 
-  // Step 2: Ensure target file exists — lazy umount may have freed the
-  // mount point dentry on distributed filesystems (BeeGFS), causing
-  // mount --bind to fail with ENOENT.  Use direct open() (touch is not
-  // in exec_safe whitelist).
+  // Ensure target file exists — lazy umount may have freed the mount point
+  // dentry on distributed filesystems (BeeGFS), causing mount --bind to fail
+  // with ENOENT.  Use direct open() (touch is not in exec_safe whitelist).
   int touch_fd = ::open(target.c_str(), O_CREAT | O_WRONLY | O_NOFOLLOW, 0644);
   if (touch_fd >= 0)
     ::close(touch_fd);
 
-  // Step 3: Bind mount with current source (creates new kernel mount)
   auto bind =
       utils::exec_safe({"mount", "--bind", source.string(), target.string()});
   if (bind.exit_code != 0) {
@@ -119,6 +144,85 @@ static bool safe_remount(const fs::path &source, const fs::path &target,
   return true;
 }
 
+/// Safely remount a stale bind mount.
+/// 1. Lazy umount (detaches from namespace, keeps alive for open fds)
+/// 2. Bind mount with current source
+/// Returns true on success.
+///
+/// Safe under all conditions:
+/// - Lazy umount never blocks and never fails on stale mounts (kernel drops
+///   the mount reference, old inode kept alive for processes with open fds)
+/// - New bind mount creates a fresh mapping to the current source inode
+/// - Processes with old fds continue accessing old data (standard Linux
+///   lazy-umount semantics, no data-loss risk)
+static bool safe_remount(const fs::path &source, const fs::path &target,
+                         bool read_only) {
+  do_umount(target);
+  return do_bind_mount(source, target, read_only);
+}
+
+/// Expand a raw [mount].paths / write_paths entry against the MAIN USER's home
+/// and map it onto an AI user home, mirroring PathResolver::to_ai_user_path.
+///
+/// The raw strings are required because ConfigParser::load() expands "~" with
+/// utils::get_effective_home(), which is /root for this root process — using
+/// Config::mount.paths here would produce /root/.bashrc for every entry.
+///
+/// @return target path -> read_only (explicit write_paths entries win)
+static std::unordered_map<std::string, bool>
+configured_targets(const core::Config &cfg, const std::string &main_user,
+                   const fs::path &ai_home) {
+  std::unordered_map<std::string, bool> out;
+  const std::string main_home = utils::get_home_dir(main_user);
+  if (main_home.empty() || ai_home.empty())
+    return out;
+
+  auto strip_slash = [](std::string s) {
+    while (s.size() > 1 && s.back() == '/')
+      s.pop_back();
+    return s;
+  };
+  const std::string main_key = strip_slash(main_home);
+  const std::string ai_key = strip_slash(ai_home.string());
+
+  auto add = [&](const std::string &raw, bool read_only) {
+    fs::path expanded = fs::path(raw);
+    if (raw == "~") {
+      expanded = fs::path(main_home);
+    } else if (raw.rfind("~/", 0) == 0) {
+      expanded = fs::path(main_home) / raw.substr(2);
+    }
+    std::error_code ec;
+    fs::path src = fs::weakly_canonical(expanded, ec);
+    if (ec)
+      return;
+    std::string key = strip_slash(src.string());
+
+    // Source under the main user's home mirrors onto the ai-user home;
+    // anything else is exposed at its own absolute path.
+    std::string target = key;
+    if (key == main_key) {
+      target = ai_key;
+    } else if (key.size() > main_key.size() &&
+               key.compare(0, main_key.size(), main_key) == 0 &&
+               key[main_key.size()] == '/') {
+      target = ai_key + key.substr(main_key.size());
+    }
+    auto it = out.find(target);
+    if (it == out.end()) {
+      out.emplace(target, read_only);
+    } else if (!read_only) {
+      it->second = false;
+    }
+  };
+
+  for (const auto &raw : cfg.mount.raw_paths)
+    add(raw, true);
+  for (const auto &raw : cfg.mount.raw_write_paths)
+    add(raw, false);
+  return out;
+}
+
 /// Check if a path has a readable .am_status file.
 /// Uses std::error_code overload to avoid throwing filesystem_error on NFS
 /// root_squash.
@@ -127,106 +231,46 @@ static bool has_status_file(const fs::path &home_dir) {
   return fs::exists(home_dir / ".am_status", ec);
 }
 
-/// Read /proc/self/mountinfo for mount entries under the given home directory.
+/// Read /proc/self/mountinfo for bind mounts under the given home directory.
 /// Unlike /proc/mounts, mountinfo preserves the real source path for bind
 /// mounts even on virtual filesystems like BeeGFS (where /proc/mounts shows
 /// only "beegfs_nodev" with no path).
 ///
-/// mountinfo format (space-separated):
-///   id parent_id major:minor root target options... - fstype source super_opts
-///
-/// For bind mounts (root != "/"), the real source path is:
-///   parent_mount_target + root_field
-/// This works for ALL filesystem types:
-///   - ext4:  parent_target("/") + root("/home/x/dir") = "/home/x/dir"  U2713
-///   - beegfs: parent_target("/mnt/b") + root("/usr/x/lib") =
-///   "/mnt/b/usr/x/lib"  U2713
-///   - tmpfs: parent_target("/run") + root("/user/1000") = "/run/user/1000"
-///   U2713
+/// Source reconstruction uses the mount point of the same device whose root is
+/// "/" (core::bind_source_of), NOT the parent mount.  Using the parent mount is
+/// the historical bug that produced non-existent sources such as
+/// "/home/usr/maxx/.gitconfig" for BeeGFS binds under /home.
 static std::vector<core::MountEntry>
 read_mountinfo_for_user(const fs::path &home_dir) {
   std::vector<core::MountEntry> entries;
   std::ifstream mi("/proc/self/mountinfo");
   if (!mi)
     return entries;
+  std::stringstream buf;
+  buf << mi.rdbuf();
+  const auto all = core::parse_mountinfo(buf.str());
 
-  // First pass: build map of mount_id U2192 mount_target for parent lookups
-  std::unordered_map<int, fs::path> parent_targets;
-  // Collect bind mounts under home_dir for second pass
-  struct BindMountInfo {
-    int parent_id;
-    fs::path root;
-    fs::path target;
-    std::string fstype;
-    bool read_only;
-  };
-  std::vector<BindMountInfo> bind_mounts;
-
-  std::string line;
-  while (std::getline(mi, line)) {
-    std::istringstream iss(line);
-    int id, parent_id;
-    std::string dev, root, target, options, fstype, source;
-    // Read fixed-position fields: id, parent, major:minor, root,
-    // mount_point, options
-    if (!(iss >> id >> parent_id >> dev >> root >> target >> options))
+  const std::string home = home_dir.string();
+  for (const auto &e : all) {
+    // Skip full filesystem mounts (root == "/"), keep bind mounts only.
+    if (e.root == "/")
+      continue;
+    if (e.target.compare(0, home.size(), home) != 0)
+      continue;
+    if (e.target.size() <= home.size())
       continue;
 
-    // Skip optional fields until the separator '-'
-    std::string sep;
-    while (iss >> sep && sep != "-") {
-    }
-    if (iss.fail())
+    std::string abs_source = core::bind_source_of(all, e);
+    if (abs_source.empty())
       continue;
+    // Kernel marks an unlinked bind source with a trailing "//deleted".
+    core::strip_deleted_bind_marker(abs_source);
 
-    // Read fstype (after '-') and mount source
-    if (!(iss >> fstype >> source))
-      continue;
-
-    parent_targets[id] = target;
-
-    // Skip non-bind mounts (root == "/" means full filesystem mount)
-    if (root == "/")
-      continue;
-
-    // Check if mount is under the target home directory
-    if (target.find(home_dir.string()) == 0 &&
-        target.size() > home_dir.string().size()) {
-      bind_mounts.push_back({parent_id, root, target, fstype,
-                             options.find("ro") != std::string::npos});
-    }
-  }
-
-  // Second pass: construct absolute source paths
-  for (const auto &bm : bind_mounts) {
     core::MountEntry me;
-    // For bind mounts, reconstruct the absolute source path:
-    //   absolute_source = parent_mount_target + root_field
-    //
-    // ⚠️ mountinfo root field is absolute (starts with '/'), e.g.,
-    //    "/usr/maxx/.bashrc".  Using fs::path::operator/ would REPLACE
-    //    the parent target with root (since root is absolute), giving the
-    //    wrong result.  String concatenation preserves both parts:
-    //      parent_target("/mnt/beegfs_data") + root("/usr/maxx/.bashrc")
-    //      = "/mnt/beegfs_data/usr/maxx/.bashrc"  ✓
-    auto parent_it = parent_targets.find(bm.parent_id);
-    if (parent_it != parent_targets.end() && !bm.root.empty()) {
-      // String concatenation to avoid fs::path::operator/ replacement bug
-      // when root starts with '/'
-      std::string parent_str = parent_it->second.string();
-      if (!bm.root.empty() && bm.root.string()[0] == '/') {
-        me.source = fs::path(parent_str + bm.root.string());
-      } else {
-        me.source = parent_it->second / bm.root;
-      }
-    } else {
-      // Fallback: use target as source (legacy behavior)
-      me.source = bm.target;
-    }
-
-    me.target = bm.target;
-    me.fstype = bm.fstype;
-    me.read_only = bm.read_only;
+    me.source = fs::path(abs_source);
+    me.target = fs::path(e.target);
+    me.fstype = e.fstype;
+    me.read_only = core::has_mount_option(e.options, "ro");
     me.active = true;
     entries.push_back(std::move(me));
   }
@@ -286,6 +330,8 @@ int main(int argc, char *argv[]) {
     std::string arg(argv[i]);
     if (arg == "--verbose" || arg == "-v") {
       verbose = true;
+    } else if (arg == "--dry-run") {
+      g_dry_run = true;
     }
   }
 
@@ -296,10 +342,15 @@ int main(int argc, char *argv[]) {
   auto logger = utils::get_logger();
   logger->set_level(verbose ? spdlog::level::debug : spdlog::level::info);
 
-  // Must be root for mount operations
-  if (geteuid() != 0) {
+  // Must be root for mount operations.  --dry-run only reads mountinfo and
+  // reports the planned actions, so it is allowed for any user (used for
+  // verification and regression without touching the kernel mount table).
+  if (geteuid() != 0 && !g_dry_run) {
     logger->error("am-mount-watch requires root privileges");
     return 2;
+  }
+  if (g_dry_run) {
+    logger->info("DRY RUN: no mount/umount/ACL/group change will be executed");
   }
 
   logger->info("am-mount-watch starting");
@@ -363,7 +414,7 @@ int main(int argc, char *argv[]) {
   // Fix ownership of .am_status files that are still owned by AI users
   // (legacy from old write_state_file that chowned to AI user).
   // All .am_status must be root:root (0644) per security policy.
-  {
+  if (!g_dry_run) {
     int fixed = 0;
     for (const auto &[uname, hdir] : ai_users) {
       fs::path sp = hdir / ".am_status";
@@ -457,6 +508,11 @@ int main(int argc, char *argv[]) {
     int drift_users{0};
     std::size_t drift_missing{0};
     std::size_t drift_mode_changed{0};
+    // P0 清理计数（plan/20261208_mount-overload.md）
+    int repaired{0};      ///< mounts remounted from an authoritative source
+    int dup_collapsed{0}; ///< stacked targets collapsed to a single layer
+    int pruned{0};        ///< config-external home-root mounts removed
+    int unrecoverable{0}; ///< stale mounts dropped for lack of any source
   } stats;
   const auto cycle_start = std::chrono::steady_clock::now();
 
@@ -511,185 +567,190 @@ int main(int argc, char *argv[]) {
       cached_main_user = main_user;
     }
 
-    // ── Group audit & reconciliation ───────────────────────────────────
-    // Reconcile AI user's supplementary groups against the configured
-    // groups from .ai-mirror.toml [ai-user] groups.
-    // This cleans up unauthorized group memberships (e.g. 'ai-mirror',
-    // other AI users' imaxx_* groups) and adds any missing groups.
-    // Runs on every mount-watch cycle for continuous compliance.
-    if (!main_user.empty()) {
-      int grp_changes = utils::reconcile_ai_user_groups(username, main_user,
-                                                        user_group_config);
-      if (grp_changes > 0) {
-        logger->info("  user {}: reconciled {} group change(s)", username,
-                     grp_changes);
-      } else if (grp_changes < 0) {
-        logger->warn("  user {}: group reconciliation failed (main='{}')",
-                     username, main_user);
-      }
-    } else {
-      logger->debug("  user {}: no main_user in .am_status, skipping group "
-                    "reconciliation",
-                    username);
-    }
-
-    // ── /tmp/ ACL lockdown ───────────────────────────────────────────────
-    // AI users must NOT have write permission on /tmp/ to prevent them from
-    // using it as a working directory and filling up the tmpfs/disk.
-    // This also enforces the project's "禁止 /tmp/ 目录操作" hard rule
-    // (root.md Section 11).
-    //
-    // The ACL is set as: u:{ai_user}:r-x (read + execute, no write)
-    // This replaces the default rwx for the user with read-only.
-    // setfacl -m modifies the ACL; -x removes entries.
-    {
-      auto acl_result = utils::exec_safe(
-          "setfacl", {"setfacl", "-m", "u:" + username + ":r-x", "/tmp"}, 5);
-      if (acl_result.exit_code == 0) {
-        logger->info("  user {}: /tmp/ ACL set to r-x (write blocked)",
-                     username);
-      } else {
-        logger->warn("  user {}: /tmp/ ACL set failed: {}", username,
-                     acl_result.stderr_output);
-      }
-    }
-
-    // ── systemd --user lockdown (continuous enforcement) ──────────────
-    // Maintain the systemd --user restriction for AI users on every
-    // mount-watch cycle. This is the watchdog counterpart of the same
-    // logic in do_configure() (commands.cpp).
-    //
-    // The drop-in overrides ExecStart of user@<UID>.service to /bin/false,
-    // preventing the systemd user instance from starting. Combined with
-    // disable-linger and SIGKILL of any running instance, this provides
-    // multi-layer protection.
-    //
-    // Using SIGKILL instead of systemctl stop avoids TimeoutStopSec=120s.
-    {
-      // Resolve UID: prefer from .am_status, fall back to /etc/passwd
-      uid_t uid = 0;
-      if (user_info) {
-        uid = user_info->uid;
-      } else {
-        struct passwd *pw = getpwnam(username.c_str());
-        if (pw)
-          uid = pw->pw_uid;
-      }
-
-      // ── MAIN USER PROTECTION (hard rule) ──────────────────────────────
-      // The main user's systemd --user must NEVER be touched. Only AI
-      // users are subject to the systemd lockdown: legacy
-      // {prefix}{main_user}_{hash} names or current /home/ai_<hash> homes.
-      // Guards:
-      //   1. username == main_user (name-level)
-      //   2. uid == main_user's uid (UID-level, catches renamed users)
-      //   3. main_user empty → cannot confirm it's an AI user → skip
-      bool is_main_user = false;
-      uid_t main_uid = 0;
+    // dry-run 只做检测：组/TMP ACL/systemd --user/linger 都是副作用操作
+    if (!g_dry_run) {
+      // ── Group audit & reconciliation ───────────────────────────────────
+      // Reconcile AI user's supplementary groups against the configured
+      // groups from .ai-mirror.toml [ai-user] groups.
+      // This cleans up unauthorized group memberships (e.g. 'ai-mirror',
+      // other AI users' imaxx_* groups) and adds any missing groups.
+      // Runs on every mount-watch cycle for continuous compliance.
       if (!main_user.empty()) {
-        struct passwd *mpw = getpwnam(main_user.c_str());
-        if (mpw)
-          main_uid = mpw->pw_uid;
-        is_main_user = (username == main_user) ||
-                       (main_uid != 0 && uid != 0 && uid == main_uid);
-      }
-      bool is_legacy_ai_user = !main_user.empty() &&
-                               username.size() > prefix.size() &&
-                               username.rfind(prefix, 0) == 0;
-      bool is_ai_user_by_name =
-          (is_legacy_ai_user || core::is_ai_user_home(home_dir)) &&
-          !is_main_user;
-
-      if (uid == 0) {
-        logger->warn("  user {}: cannot resolve UID, skipping systemd lockdown",
-                     username);
-      } else if (is_main_user) {
-        logger->debug(
-            "  user {}: is main user (UID {}), preserving systemd --user",
-            username, uid);
-      } else if (!is_ai_user_by_name) {
-        logger->debug(
-            "  user {}: not an AI user (main_user='{}'), skipping systemd "
-            "lockdown",
-            username, main_user);
+        int grp_changes = utils::reconcile_ai_user_groups(username, main_user,
+                                                          user_group_config);
+        if (grp_changes > 0) {
+          logger->info("  user {}: reconciled {} group change(s)", username,
+                       grp_changes);
+        } else if (grp_changes < 0) {
+          logger->warn("  user {}: group reconciliation failed (main='{}')",
+                       username, main_user);
+        }
       } else {
-        auto uid_str = std::to_string(uid);
-        fs::path dropin_dir = fs::path("/etc/systemd/system") /
-                              ("user@" + uid_str + ".service.d");
-        fs::path conf = dropin_dir / "00-ai-mirror-lockdown.conf";
+        logger->debug("  user {}: no main_user in .am_status, skipping group "
+                      "reconciliation",
+                      username);
+      }
 
-        // Check if drop-in is already up-to-date
-        bool need_deploy = false;
-        std::error_code stat_ec;
-        if (!fs::exists(conf, stat_ec)) {
-          need_deploy = true;
+      // ── /tmp/ ACL lockdown ───────────────────────────────────────────────
+      // AI users must NOT have write permission on /tmp/ to prevent them from
+      // using it as a working directory and filling up the tmpfs/disk.
+      // This also enforces the project's "禁止 /tmp/ 目录操作" hard rule
+      // (root.md Section 11).
+      //
+      // The ACL is set as: u:{ai_user}:r-x (read + execute, no write)
+      // This replaces the default rwx for the user with read-only.
+      // setfacl -m modifies the ACL; -x removes entries.
+      {
+        auto acl_result = utils::exec_safe(
+            "setfacl", {"setfacl", "-m", "u:" + username + ":r-x", "/tmp"}, 5);
+        if (acl_result.exit_code == 0) {
+          logger->info("  user {}: /tmp/ ACL set to r-x (write blocked)",
+                       username);
         } else {
-          std::ifstream existing(conf);
-          std::string content((std::istreambuf_iterator<char>(existing)),
-                              std::istreambuf_iterator<char>());
-          if (content.find("ExecStart=/bin/false") == std::string::npos) {
-            need_deploy = true;
-          }
+          logger->warn("  user {}: /tmp/ ACL set failed: {}", username,
+                       acl_result.stderr_output);
+        }
+      }
+
+      // ── systemd --user lockdown (continuous enforcement) ──────────────
+      // Maintain the systemd --user restriction for AI users on every
+      // mount-watch cycle. This is the watchdog counterpart of the same
+      // logic in do_configure() (commands.cpp).
+      //
+      // The drop-in overrides ExecStart of user@<UID>.service to /bin/false,
+      // preventing the systemd user instance from starting. Combined with
+      // disable-linger and SIGKILL of any running instance, this provides
+      // multi-layer protection.
+      //
+      // Using SIGKILL instead of systemctl stop avoids TimeoutStopSec=120s.
+      {
+        // Resolve UID: prefer from .am_status, fall back to /etc/passwd
+        uid_t uid = 0;
+        if (user_info) {
+          uid = user_info->uid;
+        } else {
+          struct passwd *pw = getpwnam(username.c_str());
+          if (pw)
+            uid = pw->pw_uid;
         }
 
-        if (need_deploy) {
-          std::error_code ec;
-          fs::create_directories(dropin_dir, ec);
-          if (!ec) {
-            std::ofstream ofs(conf);
-            if (ofs) {
-              ofs << "# Managed by ai-mirror (mount_watch): disable systemd "
-                     "--user\n";
-              ofs << "# for " << username << " (UID " << uid_str << ")\n";
-              ofs << "[Unit]\n";
-              ofs << "Description=ai-mirror lockdown - systemd --user "
-                     "disabled\n";
-              ofs << "[Service]\n";
-              ofs << "ExecStart=\n";
-              ofs << "ExecStart=/bin/false\n";
-              ofs << "Restart=no\n";
-              ofs << "RestartSec=0\n";
-              ofs.close();
-              logger->info("  user {}: systemd --user disabled (UID {}, "
-                           "drop-in written)",
-                           username, uid_str);
+        // ── MAIN USER PROTECTION (hard rule) ──────────────────────────────
+        // The main user's systemd --user must NEVER be touched. Only AI
+        // users are subject to the systemd lockdown: legacy
+        // {prefix}{main_user}_{hash} names or current /home/ai_<hash> homes.
+        // Guards:
+        //   1. username == main_user (name-level)
+        //   2. uid == main_user's uid (UID-level, catches renamed users)
+        //   3. main_user empty → cannot confirm it's an AI user → skip
+        bool is_main_user = false;
+        uid_t main_uid = 0;
+        if (!main_user.empty()) {
+          struct passwd *mpw = getpwnam(main_user.c_str());
+          if (mpw)
+            main_uid = mpw->pw_uid;
+          is_main_user = (username == main_user) ||
+                         (main_uid != 0 && uid != 0 && uid == main_uid);
+        }
+        bool is_legacy_ai_user = !main_user.empty() &&
+                                 username.size() > prefix.size() &&
+                                 username.rfind(prefix, 0) == 0;
+        bool is_ai_user_by_name =
+            (is_legacy_ai_user || core::is_ai_user_home(home_dir)) &&
+            !is_main_user;
+
+        if (uid == 0) {
+          logger->warn(
+              "  user {}: cannot resolve UID, skipping systemd lockdown",
+              username);
+        } else if (is_main_user) {
+          logger->debug(
+              "  user {}: is main user (UID {}), preserving systemd --user",
+              username, uid);
+        } else if (!is_ai_user_by_name) {
+          logger->debug(
+              "  user {}: not an AI user (main_user='{}'), skipping systemd "
+              "lockdown",
+              username, main_user);
+        } else {
+          auto uid_str = std::to_string(uid);
+          fs::path dropin_dir = fs::path("/etc/systemd/system") /
+                                ("user@" + uid_str + ".service.d");
+          fs::path conf = dropin_dir / "00-ai-mirror-lockdown.conf";
+
+          // Check if drop-in is already up-to-date
+          bool need_deploy = false;
+          std::error_code stat_ec;
+          if (!fs::exists(conf, stat_ec)) {
+            need_deploy = true;
+          } else {
+            std::ifstream existing(conf);
+            std::string content((std::istreambuf_iterator<char>(existing)),
+                                std::istreambuf_iterator<char>());
+            if (content.find("ExecStart=/bin/false") == std::string::npos) {
+              need_deploy = true;
             }
           }
 
-          // Reload systemd to pick up the new drop-in
-          utils::exec_safe("systemctl", {"daemon-reload"}, 30);
-        }
+          if (need_deploy) {
+            std::error_code ec;
+            fs::create_directories(dropin_dir, ec);
+            if (!ec) {
+              std::ofstream ofs(conf);
+              if (ofs) {
+                ofs << "# Managed by ai-mirror (mount_watch): disable systemd "
+                       "--user\n";
+                ofs << "# for " << username << " (UID " << uid_str << ")\n";
+                ofs << "[Unit]\n";
+                ofs << "Description=ai-mirror lockdown - systemd --user "
+                       "disabled\n";
+                ofs << "[Service]\n";
+                ofs << "ExecStart=\n";
+                ofs << "ExecStart=/bin/false\n";
+                ofs << "Restart=no\n";
+                ofs << "RestartSec=0\n";
+                ofs.close();
+                logger->info("  user {}: systemd --user disabled (UID {}, "
+                             "drop-in written)",
+                             username, uid_str);
+              }
+            }
 
-        // Kill any running systemd --user via pkill (bypasses polkit).
-        // systemctl kill uses DBus KillUnit() which requires polkit
-        // authentication; it fails in non-interactive contexts even for
-        // root. pkill sends signal via kill() syscall directly.
-        auto pkill_result = utils::exec_safe(
-            "pkill", {"pkill", "-9", "-u", uid_str, "-f", "systemd --user"}, 5);
-        if (pkill_result.exit_code == 0) {
-          logger->info("  user {}: killed systemd --user (UID {})", username,
-                       uid_str);
-        }
+            // Reload systemd to pick up the new drop-in
+            utils::exec_safe("systemctl", {"daemon-reload"}, 30);
+          }
 
-        // Ensure linger is disabled, but only when logind actually records a
-        // linger marker for this user.  /var/lib/systemd/linger/<user> is the
-        // authoritative state file; calling `loginctl disable-linger` for
-        // users that never lingered costs one D-Bus round-trip to login1 per
-        // user per cycle (25s each when logind is degraded, which made a full
-        // 547-user cycle take ~42min).  A short explicit timeout bounds the
-        // worst case even for genuine linger users when login1 is stuck.
-        if (core::is_linger_enabled(username)) {
-          stats.linger_disable_calls++;
-          auto linger = utils::exec_safe(
-              "loginctl", {"loginctl", "disable-linger", username}, 5);
-          if (linger.exit_code == 0) {
-            stats.linger_disabled++;
-            logger->info("  user {}: lingering disabled", username);
-          } else {
-            // [log-review] warn:降级自error——单个用户 disable-linger
-            // 失败不阻断整轮巡检
-            logger->warn("  user {}: disable-linger failed rc={}: {}", username,
-                         linger.exit_code, linger.stderr_output);
+          // Kill any running systemd --user via pkill (bypasses polkit).
+          // systemctl kill uses DBus KillUnit() which requires polkit
+          // authentication; it fails in non-interactive contexts even for
+          // root. pkill sends signal via kill() syscall directly.
+          auto pkill_result = utils::exec_safe(
+              "pkill", {"pkill", "-9", "-u", uid_str, "-f", "systemd --user"},
+              5);
+          if (pkill_result.exit_code == 0) {
+            logger->info("  user {}: killed systemd --user (UID {})", username,
+                         uid_str);
+          }
+
+          // Ensure linger is disabled, but only when logind actually records a
+          // linger marker for this user.  /var/lib/systemd/linger/<user> is the
+          // authoritative state file; calling `loginctl disable-linger` for
+          // users that never lingered costs one D-Bus round-trip to login1 per
+          // user per cycle (25s each when logind is degraded, which made a full
+          // 547-user cycle take ~42min).  A short explicit timeout bounds the
+          // worst case even for genuine linger users when login1 is stuck.
+          if (core::is_linger_enabled(username)) {
+            stats.linger_disable_calls++;
+            auto linger = utils::exec_safe(
+                "loginctl", {"loginctl", "disable-linger", username}, 5);
+            if (linger.exit_code == 0) {
+              stats.linger_disabled++;
+              logger->info("  user {}: lingering disabled", username);
+            } else {
+              // [log-review] warn:降级自error——单个用户 disable-linger
+              // 失败不阻断整轮巡检
+              logger->warn("  user {}: disable-linger failed rc={}: {}",
+                           username, linger.exit_code, linger.stderr_output);
+            }
           }
         }
       }
@@ -711,10 +772,8 @@ int main(int argc, char *argv[]) {
         }
         expected_mounts = std::move(filled);
 
-        // Persist back to .am_status via update_state_mounts
-        // (We use Graft.list_mounts which reads /proc/mounts — same result)
-        if (!core::UserManager::update_state_mounts(username, home_dir,
-                                                    prefix)) {
+        // Persist back to .am_status (skipped in dry-run)
+        if (!persist_state(username, home_dir, prefix)) {
           logger->warn(
               "  user {}: failed to write initial mounts to .am_status",
               username);
@@ -729,69 +788,146 @@ int main(int argc, char *argv[]) {
       }
     }
 
-    // Pre-read /proc/self/mountinfo once for the whole user, so we can
-    // fall back to mountinfo-based source recovery when .am_status has
-    // stale source paths (e.g., legacy files written without fstype or
-    // before mountinfo-based path resolution).
+    // Pre-read /proc/self/mountinfo once for the whole user.
+    //
+    // mountinfo_sources: target -> authoritative source path reconstructed from
+    // the same-device filesystem root + root field (core::bind_source_of).
+    // layer_counts: target -> number of stacked bind layers (P0-4).
+    // deleted_source_targets: targets whose source inode was unlinked
+    // ("//deleted"); target stat() may still succeed, so this is checked
+    // before the liveness layers.
     std::unordered_map<std::string, std::string> mountinfo_sources;
-    // Targets whose bind source inode was unlinked ("//deleted" in the
-    // mountinfo root field).  Target stat() may still succeed, so this must be
-    // checked before the liveness layers.
+    std::unordered_map<std::string, int> layer_counts;
+    std::unordered_map<std::string, bool> mountinfo_readonly;
     std::unordered_set<std::string> deleted_source_targets;
     {
       std::ifstream mi("/proc/self/mountinfo");
       if (mi) {
-        std::string line;
-        // First pass: collect parent mount targets (id -> target)
-        std::unordered_map<int, std::string> parent_targets;
-        struct BindMount {
-          int parent_id;
-          std::string root;
-          std::string target;
-        };
-        std::vector<BindMount> candidates;
-        while (std::getline(mi, line)) {
-          std::istringstream iss(line);
-          int id, parent_id;
-          std::string dev, root, target, options, sep, fstype, source;
-          // Read fixed-position fields up to options (field 6)
-          if (!(iss >> id >> parent_id >> dev >> root >> target >> options))
+        std::stringstream buf;
+        buf << mi.rdbuf();
+        const auto all = core::parse_mountinfo(buf.str());
+        const std::string home = home_dir.string();
+        for (const auto &e : all) {
+          if (e.root == "/")
             continue;
-          // Skip optional fields (e.g., shared:1, master:5) until separator '-'
-          while (iss >> sep && sep != "-") {
-          }
-          if (iss.fail())
+          if (e.target.compare(0, home.size(), home) != 0)
             continue;
-          // Read fstype and mount source after '-'
-          if (!(iss >> fstype >> source))
+          if (e.target.size() <= home.size())
             continue;
-          parent_targets[id] = target;
-          if (root != "/" && target.find(home_dir.string()) == 0 &&
-              target.size() > home_dir.string().size()) {
-            candidates.push_back({parent_id, root, target});
-          }
-        }
-        // Second pass: construct absolute source paths
-        for (const auto &c : candidates) {
-          auto pit = parent_targets.find(c.parent_id);
-          if (pit != parent_targets.end() && !c.root.empty() &&
-              c.root[0] == '/') {
-            std::string abs_source = pit->second + c.root;
-            // Kernel marks an unlinked bind source with a trailing
-            // "//deleted".  Record the event and recover the original path so
-            // the stale mount can be remounted from the current source.
-            if (core::strip_deleted_bind_marker(abs_source)) {
-              deleted_source_targets.insert(c.target);
-            }
-            mountinfo_sources[c.target] = abs_source;
-          }
+          ++layer_counts[e.target];
+          mountinfo_readonly[e.target] =
+              core::has_mount_option(e.options, "ro");
+          std::string abs_source = core::bind_source_of(all, e);
+          if (abs_source.empty())
+            continue;
+          if (core::strip_deleted_bind_marker(abs_source))
+            deleted_source_targets.insert(e.target);
+          mountinfo_sources[e.target] = abs_source;
         }
       }
     }
 
+    // Authoritative source for a target.  Order is deterministic:
+    //   1) mountinfo reconstruction (kernel fact, current inode)
+    //   2) layout inverse mapping: <main_home>/<target relative to home>, which
+    //      is exactly how "~/x" entries in [mount].paths are mapped onto an
+    //      ai-user home (PathResolver::to_ai_user_path)
+    //   3) the source recorded in .am_status (may predate the mountinfo fix and
+    //      contain a bogus "/home/..." prefix)
+    const std::string main_home =
+        main_user.empty() ? std::string{} : utils::get_home_dir(main_user);
+    auto layout_source = [&](const std::string &target) -> fs::path {
+      if (main_home.empty())
+        return {};
+      const std::string home = home_dir.string();
+      if (target.compare(0, home.size(), home) != 0)
+        return {};
+      if (target.size() <= home.size() || target[home.size()] != '/')
+        return {};
+      std::string rel = target.substr(home.size() + 1);
+      if (rel.empty() || rel.find("..") != std::string::npos)
+        return {};
+      return fs::path(main_home) / rel;
+    };
+    auto resolve_target_source = [&](const std::string &target,
+                                     const std::string &recorded) -> fs::path {
+      auto mit = mountinfo_sources.find(target);
+      if (mit != mountinfo_sources.end() && !mit->second.empty() &&
+          source_exists(mit->second)) {
+        return fs::path(mit->second);
+      }
+      fs::path mirrored = layout_source(target);
+      if (!mirrored.empty() && source_exists(mirrored))
+        return mirrored;
+      if (!recorded.empty() && source_exists(recorded))
+        return fs::path(recorded);
+      return {};
+    };
+
+    // ================================================================
+    // P0-4: 同一 target 的重复 bind 层收敛为 1 层
+    // ================================================================
+    // 内核允许对同一 mount point 反复 bind，每次叠一层（每层各占一条
+    // mountinfo 与一个 systemd mount unit）。旧版 Graft::bind_mount() 命中
+    // 已挂载仍继续 bind，98.7 实测 57 个 target 叠了 58 层。整叠弹出后按
+    // 权威源重新挂一层；源不可确定时只记录不改动（fail-closed：宁可留冗余
+    // 也不丢挂载）。
+    for (const auto &[tgt, layers] : layer_counts) {
+      if (layers <= 1)
+        continue;
+      fs::path src = resolve_target_source(tgt, "");
+      if (src.empty()) {
+        logger->warn("  duplicate mount layers={} at {} but no resolvable "
+                     "source, left unchanged",
+                     layers, tgt);
+        continue;
+      }
+      const bool ro = mountinfo_readonly[tgt];
+      logger->warn("  duplicate mount layers={} at {} -> collapsing to one",
+                   layers, tgt);
+      bool cleared = true;
+      for (int i = 0; i < layers; ++i) {
+        if (!do_umount(tgt)) {
+          cleared = false;
+          break;
+        }
+      }
+      if (cleared && do_bind_mount(src, tgt, ro)) {
+        logger->info("  collapsed duplicate layers: {} ({} -> 1)", tgt, layers);
+        stats.dup_collapsed++;
+        persist_state(username, home_dir, prefix);
+      } else {
+        logger->error("  collapse failed, target needs repair next cycle: {}",
+                      tgt);
+      }
+    }
+
     for (const auto &mi : expected_mounts) {
-      fs::path target(mi.target);
-      fs::path source(mi.source);
+      const fs::path target(mi.target);
+
+      // Remount from the authoritative source (mountinfo → layout inverse →
+      // recorded).  Returns false when no source can be resolved, in which
+      // case the caller decides whether to drop the mount.
+      auto repair = [&](const char *reason) -> bool {
+        fs::path src = resolve_target_source(mi.target, mi.source);
+        logger->warn("  {}: {} (src: {})", reason, mi.target,
+                     src.empty() ? mi.source : src.string());
+        if (src.empty())
+          return false;
+        if (!safe_remount(src, target, mi.read_only))
+          return false;
+        logger->info("  remounted ({}): {} -> {}", reason, src.string(),
+                     mi.target);
+        stats.repaired++;
+        persist_state(username, home_dir, prefix);
+        return true;
+      };
+      auto mounted_source = [&](const core::MountInfo &m) -> fs::path {
+        auto it = mountinfo_sources.find(m.target);
+        if (it != mountinfo_sources.end() && !it->second.empty())
+          return fs::path(it->second);
+        return fs::path(m.source);
+      };
 
       // ================================================================
       // Layer 0: Unlinked bind source ("//deleted" in mountinfo root)
@@ -802,25 +938,12 @@ int main(int argc, char *argv[]) {
       // the liveness layers below would miss it.  Remount from the recovered
       // source when it exists; otherwise unmount the unreachable mount.
       if (deleted_source_targets.count(mi.target)) {
-        auto mit = mountinfo_sources.find(mi.target);
-        fs::path recovered =
-            (mit != mountinfo_sources.end()) ? fs::path(mit->second) : source;
-        logger->warn("  stale source (unlinked inode): {} (src: {})", mi.target,
-                     recovered.string());
-        if (source_exists(recovered) &&
-            safe_remount(recovered, target, mi.read_only)) {
-          logger->info("  remounted (deleted-source fix): {} -> {}",
-                       recovered.string(), mi.target);
-          core::UserManager::update_state_mounts(username, home_dir, prefix);
-        } else {
-          auto um = utils::exec_safe({"umount", "-l", mi.target});
-          if (um.exit_code == 0) {
+        if (!repair("stale source (unlinked inode)")) {
+          if (do_umount(target)) {
             logger->info("  unmounted unrecoverable stale mount: {}",
                          mi.target);
-            core::UserManager::update_state_mounts(username, home_dir, prefix);
-          } else {
-            logger->warn("  failed to unmount stale mount {}: {}", mi.target,
-                         um.stderr_output);
+            stats.unrecoverable++;
+            persist_state(username, home_dir, prefix);
           }
         }
         continue;
@@ -837,24 +960,11 @@ int main(int argc, char *argv[]) {
       // We MUST check this for every mount, even those with "virtual"
       // fstype labels (BeeGFS), because the target is always a real path
       // on a real filesystem and stat() on it always works.
-      bool is_virtual_source_path =
+      const bool is_virtual_source_path =
           ai_mirror::core::is_virtual_source(mi.source, mi.fstype);
 
       if (!is_mount_alive(target)) {
-        // Target is dead — try safe remount via mountinfo
-        auto mit = mountinfo_sources.find(mi.target);
-        if (mit != mountinfo_sources.end() && source_exists(mit->second)) {
-          // mountinfo has correct source AND it exists → safe to remount
-          logger->warn("  stale mount target (ENOENT): {}", mi.target);
-          if (safe_remount(mit->second, target, mi.read_only)) {
-            logger->info("  remounted: {} -> {}", mit->second, mi.target);
-            // Persist corrected state
-            core::UserManager::update_state_mounts(username, home_dir, prefix);
-          }
-        } else {
-          logger->warn("  stale mount target, cannot recover: {} (src: {})",
-                       mi.target, mi.source);
-        }
+        repair("stale mount target (ENOENT)");
         continue;
       }
 
@@ -864,26 +974,10 @@ int main(int argc, char *argv[]) {
       // A bind mount can be silently removed (umounted externally) while
       // leaving the target file behind.  stat(target) returns 0 (the file
       // exists), but the mount is MISSING — the file is a regular file,
-      // not a mount point.  Verify by checking /proc/self/mountinfo.
-      //
-      // mountinfo_sources is built from /proc/self/mountinfo at the start
-      // of each user's check cycle.  If target is in mountinfo_sources,
-      // the kernel has a mount entry for it → it's a real bind mount.
-      // If not, the mount was removed — remount it.
-      if (mountinfo_sources.find(mi.target) == mountinfo_sources.end()) {
-        // Mount is missing from kernel table but target file exists
-        logger->warn("  mount missing from kernel table: {} (src: {})",
-                     mi.target, mi.source);
-        // Try to remount using source from .am_status
-        if (source_exists(source)) {
-          if (safe_remount(source, target, mi.read_only)) {
-            logger->info("  remounted missing mount: {} -> {}", mi.source,
-                         mi.target);
-            core::UserManager::update_state_mounts(username, home_dir, prefix);
-          }
-        } else {
-          logger->warn("  cannot remount, source missing: {}", mi.source);
-        }
+      // not a mount point.
+      if (mountinfo_sources.find(mi.target) == mountinfo_sources.end() &&
+          layer_counts.find(mi.target) == layer_counts.end()) {
+        repair("mount missing from kernel table");
         continue;
       }
 
@@ -894,36 +988,14 @@ int main(int argc, char *argv[]) {
       // the kernel mount may still reference the old (unlinked) inode.
       // stat(target) returns 0 (mount exists) but the file content is
       // stale or empty.  Compare source and target size/mtime to detect.
-      //
-      // This works even for "virtual" fstypes (BeeGFS) where the source
-      // in `.am_status` has been resolved to a real path by
-      // update_state_mounts or mountinfo recovery.
       {
         struct stat src_st, tgt_stat;
-        bool src_ok = (::stat(source.c_str(), &src_st) == 0);
+        bool src_ok = (::stat(mounted_source(mi).c_str(), &src_st) == 0);
         bool tgt_ok = (::stat(target.c_str(), &tgt_stat) == 0);
         if (src_ok && tgt_ok &&
             (src_st.st_size != tgt_stat.st_size ||
              src_st.st_mtime != tgt_stat.st_mtime)) {
-          // Metadata mismatch — source was replaced after mount was created
-          logger->warn("  metadata mismatch: src={}b/mtime={} tgt={}b/mtime={}",
-                       src_st.st_size, src_st.st_mtime, tgt_stat.st_size,
-                       tgt_stat.st_mtime);
-          // Determine the correct source path (mountinfo has it for BeeGFS)
-          auto mit = mountinfo_sources.find(mi.target);
-          fs::path correct_source =
-              (mit != mountinfo_sources.end()) ? fs::path(mit->second) : source;
-          if (source_exists(correct_source)) {
-            if (safe_remount(correct_source, target, mi.read_only)) {
-              logger->info("  remounted (metadata fix): {} -> {}",
-                           correct_source.string(), mi.target);
-              core::UserManager::update_state_mounts(username, home_dir,
-                                                     prefix);
-            }
-          } else {
-            logger->warn("  cannot remount, source missing: {}",
-                         correct_source.string());
-          }
+          repair("metadata mismatch (source replaced)");
           continue;
         }
       }
@@ -940,29 +1012,15 @@ int main(int argc, char *argv[]) {
       // preserve inode — inode comparison would false-positive on every
       // healthy mount.  We skip inode check for virtual fstypes and rely
       // on Layer 1 (target ENOENT) instead.
-      //
-      // On NFS, inode numbers are reused across file lifetime so
-      // comparison is unreliable.  NFS is classified as non-virtual
-      // (fstype=nfs4, not in virtual_fstypes set).  We still attempt
-      // inode comparison for NFS but it will rarely trigger (NFS inode
-      // reuse would require the same inode to be reassigned, which is
-      // practically unlikely within a 5-minute window).
       if (!is_virtual_source_path) {
         struct stat src_st, tgt_st;
-        bool src_ok = (::stat(source.c_str(), &src_st) == 0);
+        const fs::path cmp_src = mounted_source(mi);
+        bool src_ok = (::stat(cmp_src.c_str(), &src_st) == 0);
         bool tgt_ok = (::stat(target.c_str(), &tgt_st) == 0);
-
         if (src_ok && tgt_ok &&
             (src_st.st_ino != tgt_st.st_ino ||
              src_st.st_dev != tgt_st.st_dev)) {
-          // Inode mismatch: source was atomically replaced
-          logger->warn("  inode mismatch src={}/{} tgt={}/{} — stale data",
-                       src_st.st_dev, src_st.st_ino, tgt_st.st_dev,
-                       tgt_st.st_ino);
-          if (safe_remount(source, target, mi.read_only)) {
-            logger->info("  remounted: {} -> {}", mi.source, mi.target);
-            core::UserManager::update_state_mounts(username, home_dir, prefix);
-          }
+          repair("inode mismatch (source replaced)");
           continue;
         }
       }
@@ -971,94 +1029,129 @@ int main(int argc, char *argv[]) {
       // Layer 3: Source existence (virtual FS skip, real FS check)
       // ================================================================
       // Skip source stat for virtual fstypes (proc, tmpfs, beegfs, etc.)
-      // to avoid stat() on a pseudo-device name that would always fail
-      // or require a metadata server RPC on distributed filesystems.
-      if (is_virtual_source_path) {
+      // to avoid stat() on a pseudo-device name that would always fail.
+      if (is_virtual_source_path)
         continue;
-      }
 
-      if (!source_exists(source)) {
-        // Source missing — try to recover from mountinfo
-        auto mit = mountinfo_sources.find(mi.target);
-        if (mit != mountinfo_sources.end() && source_exists(mit->second)) {
-          // mountinfo has correct path → persist it
+      if (!source_exists(mi.source)) {
+        fs::path corrected = resolve_target_source(mi.target, mi.source);
+        if (!corrected.empty()) {
           logger->warn("  stale source in .am_status: {} -> {} (correct: {})",
-                       mi.source, mi.target, mit->second);
-          core::UserManager::update_state_mounts(username, home_dir, prefix);
+                       mi.source, mi.target, corrected.string());
+          persist_state(username, home_dir, prefix);
         } else {
           logger->warn("  source missing, cannot recover: {} -> {}", mi.source,
                        mi.target);
+        }
+      }
+    }
+
+    // ================================================================
+    // Layer 4: Config consistency check
+    // ================================================================
+    // Expected targets come from the mounts' own configs, expanded against the
+    // MAIN USER's home.  Config.mount.paths cannot be used directly: load()
+    // expanded "~" with get_effective_home(), which is /root for this root
+    // process, so every path would point at /root.
+    std::unordered_map<std::string, bool> configured;
+    bool have_config = false;
+    auto merge_config = [&](const fs::path &path) {
+      std::error_code cec;
+      if (path.empty() || !fs::exists(path, cec))
+        return;
+      auto cfg = core::ConfigParser::load(path);
+      if (!cfg.loaded ||
+          (cfg.mount.raw_paths.empty() && cfg.mount.raw_write_paths.empty()))
+        return;
+      have_config = true;
+      for (auto &[tgt, ro] : configured_targets(cfg, main_user, home_dir)) {
+        auto it = configured.find(tgt);
+        if (it == configured.end())
+          configured.emplace(tgt, ro);
+        else if (!ro)
+          it->second = false; // explicit write wins
+      }
+    };
+    if (!main_user.empty()) {
+      merge_config((user_info && !user_info->project_path.empty()
+                        ? fs::path(user_info->project_path)
+                        : home_dir) /
+                   ".ai-mirror.toml");
+      merge_config(fs::path(utils::get_home_dir(main_user)) /
+                   ".ai-mirror.toml");
+    }
+
+    if (have_config && !configured.empty()) {
+      std::unordered_map<std::string, bool> state_modes;
+      for (const auto &m : expected_mounts)
+        state_modes[m.target] = m.read_only;
+
+      std::vector<std::string> missing;
+      std::vector<std::string> mode_mismatch;
+      for (const auto &[tgt, ro] : configured) {
+        auto sit = state_modes.find(tgt);
+        if (sit == state_modes.end()) {
+          missing.push_back(tgt);
+        } else if (sit->second != ro) {
+          // Reported only: mode changes are a permission-model decision and
+          // are not applied here (user instruction 2026-12-08).
+          mode_mismatch.push_back(tgt);
+        }
+      }
+      // Drift is aggregated into one summary line per cycle: the same
+      // users/paths repeat every cycle until 'am update' runs, so per-path
+      // warnings flooded the log (4,578,224 [warning] lines / 1.6GB).
+      // Per-user detail stays available at debug (--verbose).
+      if (!missing.empty() || !mode_mismatch.empty()) {
+        stats.drift_users++;
+        stats.drift_missing += missing.size();
+        stats.drift_mode_changed += mode_mismatch.size();
+        for (const auto &m : missing) {
+          logger->debug("  user {}: config mount not in .am_status: {}",
+                        username, m);
+        }
+        for (const auto &m : mode_mismatch) {
+          logger->debug("  user {}: mount mode changed: {}", username, m);
+        }
+      }
+
+      // ================================================================
+      // P0-2: 剪掉「配置已不包含」的 home 根级挂载
+      // ================================================================
+      // 判据全部是结构事实，不给数值阈值：
+      //   1) 配置成功加载且非空（否则无法判定“多余”，一律不动）
+      //   2) target 直接位于 ai-user home 下（<home>/<name>，home 根级镜像）
+      //   3) target 出现在 .am_status 里（确实由 am 创建过，不是外部挂载）
+      //   4) target 不在配置展开集合中
+      //   5) 权威源解析成功且其父目录等于主用户 home（确认是 ~/ 镜像项）
+      // 更深层的挂载（如 ~/dev/proj）不在此处裁剪，交由 am update 处理。
+      const std::string home_prefix = home_dir.string() + "/";
+      for (const auto &[tgt, layers] : layer_counts) {
+        if (configured.count(tgt))
           continue;
+        if (state_modes.find(tgt) == state_modes.end())
+          continue;
+        if (tgt.compare(0, home_prefix.size(), home_prefix) != 0)
+          continue;
+        const std::string name = tgt.substr(home_prefix.size());
+        if (name.find('/') != std::string::npos)
+          continue;
+        fs::path src = resolve_target_source(tgt, "");
+        if (src.empty())
+          continue;
+        if (main_home.empty() || src.parent_path() != fs::path(main_home))
+          continue;
+        logger->warn("  mount not in config (home-root mirror), removing: {} "
+                     "(src: {})",
+                     tgt, src.string());
+        for (int i = 0; i < layers; ++i) {
+          if (!do_umount(tgt))
+            break;
         }
+        stats.pruned++;
+        persist_state(username, home_dir, prefix);
       }
     }
-
-    // ================================================================
-    // Layer 4: Config consistency check — detect MISSING mounts
-    // ================================================================
-    // Compare the project's .ai-mirror.toml mount paths against the
-    // mounts recorded in .am_status.  If the config lists a mount that
-    // .am_status doesn't have, the mount was added to the config AFTER
-    // the AI user was created, and 'am update' was not run.
-    // Mark the project as needing an update so the user is notified.
-    if (user_info && !main_user.empty()) {
-      // Legacy layout keeps the config inside the home (== project); the
-      // current layout keeps it in the project directory, which is separate
-      // from the home.
-      fs::path config_dir = user_info->project_path.empty()
-                                ? home_dir
-                                : fs::path(user_info->project_path);
-      fs::path config_path = config_dir / ".ai-mirror.toml";
-      std::error_code ec;
-      if (fs::exists(config_path, ec)) {
-        auto project_config = core::ConfigParser::load(config_path);
-        auto specs = project_config.mount_specs();
-        if (project_config.loaded && !specs.empty()) {
-          // Build set of target paths from .am_status
-          std::unordered_map<std::string, bool> status_modes;
-          for (const auto &m : expected_mounts) {
-            status_modes[m.target] = m.read_only;
-          }
-          // Check each config mount path
-          // NOTE: Must resolve (canonicalize) paths the same way
-          // do_configure() does, to handle trailing slashes and symlinks.
-          // A raw path like "~/.share/" produces a different expected target
-          // than the resolved "/foo/.share" stored in .am_status.
-          std::vector<std::string> missing;
-          std::vector<std::string> mode_mismatch;
-          for (const auto &spec : specs) {
-            auto source_opt = core::PathResolver::resolve(spec.path.string());
-            if (!source_opt)
-              continue;
-            auto expected_target = core::PathResolver::to_ai_user_path(
-                *source_opt, username, main_user, home_dir);
-            auto mode_it = status_modes.find(expected_target.string());
-            if (mode_it == status_modes.end()) {
-              missing.push_back(spec.path.string());
-            } else if (mode_it->second != spec.read_only) {
-              mode_mismatch.push_back(spec.path.string());
-            }
-          }
-          // Drift is aggregated into one summary line per cycle: the same
-          // users/paths repeat every cycle until 'am update' runs, so per-path
-          // warnings flooded the log (4,578,224 [warning] lines / 1.6GB).
-          // Per-user detail stays available at debug (--verbose).
-          if (!missing.empty() || !mode_mismatch.empty()) {
-            stats.drift_users++;
-            stats.drift_missing += missing.size();
-            stats.drift_mode_changed += mode_mismatch.size();
-            for (const auto &m : missing) {
-              logger->debug("  user {}: config mount not in .am_status: {}",
-                            username, m);
-            }
-            for (const auto &m : mode_mismatch) {
-              logger->debug("  user {}: mount mode changed: {}", username, m);
-            }
-          }
-        }
-      }
-    }
-
     if (verbose) {
       logger->info("  user {}: {} mount(s) healthy", username,
                    expected_mounts.size());
@@ -1066,7 +1159,7 @@ int main(int argc, char *argv[]) {
     continue;
   }
 
-  if (sharded) {
+  if (sharded && !g_dry_run) {
     const std::size_t next = (shard_cursor + shard_processed) % shard_total;
     std::error_code ec;
     fs::create_directories(shard_cursor_path.parent_path(), ec);
@@ -1109,11 +1202,14 @@ int main(int argc, char *argv[]) {
   const double elapsed_s = std::chrono::duration<double>(
                                std::chrono::steady_clock::now() - cycle_start)
                                .count();
-  logger->info("am-mount-watch finished (no unmounts performed): "
-               "users={} of {} linger_disable_calls={} linger_disabled={} "
+  logger->info("am-mount-watch finished{}: "
+               "users={} of {} repaired={} dup_collapsed={} pruned={} "
+               "unrecoverable={} linger_disable_calls={} linger_disabled={} "
                "elapsed={:.1f}s",
+               g_dry_run ? " (DRY RUN, nothing changed)" : "",
                sharded ? shard_processed : ai_users.size(),
-               sharded ? shard_total : ai_users.size(),
+               sharded ? shard_total : ai_users.size(), stats.repaired,
+               stats.dup_collapsed, stats.pruned, stats.unrecoverable,
                stats.linger_disable_calls, stats.linger_disabled, elapsed_s);
   return 0;
 }

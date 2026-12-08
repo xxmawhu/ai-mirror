@@ -1,4 +1,5 @@
 #include "ai_mirror/core/user_manager.hpp"
+#include "ai_mirror/core/mountinfo.hpp"
 #include "ai_mirror/core/ai_user_hash.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/ai_user_index.hpp"
@@ -1331,58 +1332,36 @@ bool UserManager::update_state_mounts(const std::string &username,
   //    /proc/mounts column 1 (device) shows "beegfs_nodev" for all BeeGFS
   //    mounts — this is the FUSE device name, not the actual source path.
   //    /proc/self/mountinfo field 4 (root) contains the ORIGINAL source
-  //    path of a bind mount, relative to the filesystem root:
+  //    path of a bind mount, relative to the *filesystem* root:
   //      beegfs_nodev /target/path/.bashrc beegfs ...
   //      mountinfo field 4 (root) = /usr/maxx/.bashrc  ← REAL source!
   //    Full source = filesystem_root_mount + root_field
   //    = /mnt/beegfs_data + /usr/maxx/.bashrc
   //    = /mnt/beegfs_data/usr/maxx/.bashrc
   //
-  //    We parse mountinfo once, walk parent IDs to find the filesystem root
-  //    mount point, and construct the absolute source path for each target.
+  //    The filesystem root MUST be the mount point of the same device with
+  //    root "/" (core::bind_source_of).  Walking up to the first ancestor with
+  //    root "/" instead picks the parent mount — for a BeeGFS bind whose
+  //    target is under /home that is the /home xfs filesystem, yielding
+  //    "/home/usr/maxx/.gitconfig", a path that exists nowhere.  Such bogus
+  //    sources made every later repair fail (measured on 98.7: 344 sandboxes
+  //    lost their ~/.gitconfig bind).
   std::unordered_map<std::string, std::string>
       mountinfo_source; // target→source
   {
     std::ifstream mi("/proc/self/mountinfo");
     if (mi.is_open()) {
-      // Parse all mountinfo entries into lookup tables
-      struct MiEntry {
-        int id, parent;
-        std::string root, mount, fstype;
-      };
-      std::unordered_map<int, MiEntry> entries;
-      std::string line;
-      while (std::getline(mi, line)) {
-        std::istringstream iss(line);
-        MiEntry e;
-        std::string dummy, src;
-        iss >> e.id >> e.parent >> dummy >> e.root >> e.mount;
-        while (iss >> dummy && dummy != "-") {
-        }
-        iss >> e.fstype >> src;
-        entries[e.id] = std::move(e);
-      }
-      // For each entry, find the filesystem root (root="/") by walking parents
-      for (auto &[id, e] : entries) {
+      std::stringstream buf;
+      buf << mi.rdbuf();
+      auto all = core::parse_mountinfo(buf.str());
+      for (const auto &e : all) {
         if (e.root == "/")
-          continue; // skip root mounts themselves
-        // Walk up to find the root mount (same fstype)
-        std::string fs_root;
-        int pid = e.parent;
-        for (int i = 0; i < 10 && pid > 0; i++) {
-          auto pit = entries.find(pid);
-          if (pit == entries.end())
-            break;
-          if (pit->second.root == "/") {
-            fs_root = pit->second.mount;
-            break;
-          }
-          pid = pit->second.parent;
-        }
-        if (!fs_root.empty() && !e.root.empty() && e.root[0] == '/') {
-          // Construct the real source path
-          mountinfo_source[e.mount] = fs_root + e.root;
-        }
+          continue; // root mounts are the device bases, not binds
+        std::string abs_source = core::bind_source_of(all, e);
+        if (abs_source.empty())
+          continue;
+        core::strip_deleted_bind_marker(abs_source);
+        mountinfo_source[e.target] = abs_source;
       }
     }
   }

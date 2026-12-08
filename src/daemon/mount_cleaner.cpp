@@ -10,6 +10,7 @@
 // issue 20261208_mount-overload（98.7 顶层挂载点 6033，255 条源已删除 bind）；
 // log/mount-stale-snapshot.20261208.txt 记录清理前快照。
 #include "ai_mirror/daemon/mount_cleaner.hpp"
+#include "ai_mirror/core/mountinfo.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/vfs_util.hpp"
@@ -74,40 +75,25 @@ std::vector<fs::path> MountCleaner::find_stale_mounts() {
   //   2. the reconstructed source path does not exist, or
   //   3. the mount target's parent directory no longer exists (orphaned
   //      sandbox whose home was removed).
+  //
+  // The source base must be the mount point of the SAME device with root "/"
+  // (core::bind_source_of).  Using the parent mount produced paths like
+  // "/home/usr/maxx/.gitconfig" for BeeGFS binds under /home; those never
+  // exist, so every such mount was reported stale and unmounted (98.7 lost 344
+  // ~/.gitconfig binds this way).
   std::ifstream mi("/proc/self/mountinfo");
   if (!mi)
     return stale;
+  std::stringstream buf;
+  buf << mi.rdbuf();
+  const auto all = core::parse_mountinfo(buf.str());
 
-  std::unordered_map<int, std::string> parent_targets;
-  struct Candidate {
-    int parent_id;
-    std::string root;
-    std::string target;
-  };
-  std::vector<Candidate> candidates;
-
-  std::string line;
-  while (std::getline(mi, line)) {
-    std::istringstream iss(line);
-    int id, parent_id;
-    std::string dev, root, target, options, sep, fstype, source;
-    if (!(iss >> id >> parent_id >> dev >> root >> target >> options))
+  for (const auto &c : all) {
+    if (c.root == "/" || !under_ai_home(c.target))
       continue;
-    while (iss >> sep && sep != "-") {
-    }
-    if (iss.fail() || !(iss >> fstype >> source))
-      continue;
-    parent_targets[id] = target;
-    if (root != "/" && under_ai_home(target)) {
-      candidates.push_back({parent_id, root, target});
-    }
-  }
-
-  for (const auto &c : candidates) {
-    auto pit = parent_targets.find(c.parent_id);
-    if (pit == parent_targets.end() || c.root.empty() || c.root[0] != '/')
-      continue;
-    std::string abs_source = pit->second + c.root;
+    std::string abs_source = core::bind_source_of(all, c);
+    if (abs_source.empty())
+      continue; // device base unknown — cannot judge, do not mark stale
     bool unlinked = core::strip_deleted_bind_marker(abs_source);
 
     struct stat src_st;
@@ -127,7 +113,6 @@ std::vector<fs::path> MountCleaner::find_stale_mounts() {
           c.target, abs_source, unlinked, src_ok, parent_ok);
     }
   }
-
   return stale;
 }
 

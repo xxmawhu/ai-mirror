@@ -77,6 +77,30 @@ inline bool is_virtual_source(const std::string &source,
   return is_virtual_source_fallback(source);
 }
 
+/// 还原 /proc/self/mountinfo 的八进制转义（空格写成 \040 等）。
+///
+/// mountinfo 的第 4/5 字段对空格、制表、换行、反斜杠做八进制转义，
+/// 直接与真实路径比较会漏判含空格的挂载点，故统一还原后再比较。
+/// @param field mountinfo 原始字段
+/// @return 还原后的路径
+inline std::string unescape_mount_field(const std::string &field) {
+  std::string out;
+  out.reserve(field.size());
+  for (std::size_t i = 0; i < field.size(); ++i) {
+    if (field[i] == '\\' && i + 3 < field.size() && field[i + 1] >= '0' &&
+        field[i + 1] <= '7' && field[i + 2] >= '0' && field[i + 2] <= '7' &&
+        field[i + 3] >= '0' && field[i + 3] <= '7') {
+      out.push_back(static_cast<char>(((field[i + 1] - '0') << 6) |
+                                      ((field[i + 2] - '0') << 3) |
+                                      (field[i + 3] - '0')));
+      i += 3;
+    } else {
+      out.push_back(field[i]);
+    }
+  }
+  return out;
+}
+
 /// 去除 bind 源路径末尾的内核 "//deleted" 标记。
 ///
 /// /proc/self/mountinfo 在 bind 源 inode 被 unlink 后于 root 字段追加该标记。

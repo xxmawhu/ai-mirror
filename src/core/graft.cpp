@@ -395,17 +395,19 @@ bool Graft::bind_mount(const fs::path &source, const fs::path &target,
     return false;
   }
 
-  if (is_mounted(target)) {
-    utils::get_logger()->info(
-        "Target already mounted, will still fix ownership if needed: {}",
-        target.string());
-  }
-
-  // Double-check with live /proc/mounts to avoid cache staleness
+  // 幂等性：目标已挂载时直接返回，不再叠一层 bind。
+  //
+  // DESIGN: Linux 允许对同一 mount point 反复 bind，内核会把它们叠成多层，
+  // 每层各自一个 mountinfo 条目 / systemd mount unit，且 target 仍只显示
+  // 最上层内容 —— 外观正常、规模持续膨胀（98.7 实测 57 个 target 累积
+  // 58 层冗余，见 plan/20261208_mount-overload.md P0-4）。旧实现在此处只
+  // 记日志不返回，因此每次 am update / mount_watch 都会再叠一层。
+  // 归属修复由调用方（cmd_update 的 is_mounted 分支）在 continue 前完成，
+  // 模式变更由 mode-change 分支先 umount 再调用本函数，故此处早退安全。
   if (is_mounted_live(target)) {
-    utils::get_logger()->info("Target already mounted (live check), will still "
-                              "fix ownership if needed: {}",
+    utils::get_logger()->info("Target already mounted, skip bind: {}",
                               target.string());
+    return true;
   }
 
   if (!security::validate_path_exists(source)) {
@@ -487,17 +489,25 @@ bool Graft::is_mounted(const fs::path &target) const {
   return false;
 }
 
-// Live check: bypass cache and read /proc/mounts directly (for critical mount
-// operations)
+// Live check: bypass cache and read /proc/self/mountinfo directly (for critical
+// mount operations).  /proc/mounts escapes spaces as \040; unescape before
+// comparing, otherwise paths containing spaces never match.
 bool Graft::is_mounted_live(const fs::path &target) const {
   auto canon_target = security::safe_canonical(target);
-  std::ifstream mounts("/proc/mounts");
+  std::ifstream mounts("/proc/self/mountinfo");
   std::string line;
   while (std::getline(mounts, line)) {
     std::istringstream iss(line);
-    std::string device, mount_point, fs_type, options;
-    iss >> device >> mount_point >> fs_type >> options;
-    if (security::safe_canonical(fs::path(mount_point)) == canon_target) {
+    int id, parent_id;
+    std::string dev, root, mount_point, options, sep, fs_type, source;
+    if (!(iss >> id >> parent_id >> dev >> root >> mount_point >> options))
+      continue;
+    while (iss >> sep && sep != "-") {
+    }
+    if (iss.fail() || !(iss >> fs_type >> source))
+      continue;
+    if (security::safe_canonical(fs::path(
+            core::unescape_mount_field(mount_point))) == canon_target) {
       return true;
     }
   }
@@ -517,53 +527,58 @@ int Graft::cleanup_duplicate_mounts(const std::string &username) {
     return 0;
   }
 
-  std::ifstream mounts("/proc/mounts");
-  if (!mounts.is_open()) {
+  std::ifstream mountinfo("/proc/self/mountinfo");
+  if (!mountinfo.is_open()) {
     utils::get_logger()->error(
-        "Cannot open /proc/mounts for duplicate cleanup");
+        "Cannot open /proc/self/mountinfo for duplicate cleanup");
     return 0;
   }
+
+  // Count bind layers per target under this user's home.  mountinfo escapes
+  // spaces (\040) and its fstype position shifts with optional fields, so the
+  // separator '-' is located dynamically.
+  std::map<std::string, int> layer_count;
   std::string line;
-
-  // Collect all mount entries for this user, preserving order.
-  // Later entries in /proc/mounts are the "newer" stacked mounts.
-  std::vector<std::pair<std::string, std::string>> user_entries;
-  while (std::getline(mounts, line)) {
+  while (std::getline(mountinfo, line)) {
     std::istringstream iss(line);
-    std::string device, mount_point, fs_type, options;
-    iss >> device >> mount_point >> fs_type >> options;
-
-    if (mount_point.find(user_home) == 0 &&
-        (mount_point.length() == user_home.length() ||
-         mount_point[user_home.length()] == '/')) {
-      user_entries.emplace_back(mount_point, line);
+    int id, parent_id;
+    std::string dev, root, mount_point, options, sep, fs_type, source;
+    if (!(iss >> id >> parent_id >> dev >> root >> mount_point >> options))
+      continue;
+    while (iss >> sep && sep != "-") {
+    }
+    if (iss.fail() || !(iss >> fs_type >> source))
+      continue;
+    if (root == "/")
+      continue; // base filesystem mount, not a bind layer
+    std::string target = core::unescape_mount_field(mount_point);
+    if (target.find(user_home) == 0 && (target.length() == user_home.length() ||
+                                        target[user_home.length()] == '/')) {
+      ++layer_count[target];
     }
   }
 
-  // Group by target path to find duplicates
-  std::map<std::string, std::vector<size_t>> target_groups;
-  for (size_t i = 0; i < user_entries.size(); ++i) {
-    target_groups[user_entries[i].first].push_back(i);
-  }
-
   int cleaned = 0;
-  for (const auto &[target, indices] : target_groups) {
-    if (indices.size() <= 1)
+  for (const auto &[target, layers] : layer_count) {
+    if (layers <= 1)
       continue;
 
-    // Linux mounts stack when same target is mounted multiple times.
-    // Each umount -l pops one mount from the stack; calling N-1
-    // times leaves exactly one mount (the newest/last entry).
-    for (size_t j = 0; j < indices.size() - 1; ++j) {
-      utils::get_logger()->info("Removing duplicate mount #{} of {} for {}: {}",
-                                j + 1, indices.size(), username, target);
+    // Drop every layer, not layers-1: umount always pops the TOP of the
+    // stack, which is the newest layer — peeling only the surplus can leave
+    // the oldest (possibly already unlinked) layer underneath.  The caller
+    // (cmd_update mount-plan loop) remounts exactly one layer from the
+    // current source afterwards.
+    for (int j = 0; j < layers; ++j) {
+      utils::get_logger()->info(
+          "Removing duplicate mount layer {}/{} for {}: {}", j + 1, layers,
+          username, target);
       auto result = utils::exec_safe({"umount", "-l", target});
       if (result.exit_code == 0) {
         cleaned++;
-        utils::get_logger()->debug("Lazy unmounted duplicate: {}", target);
       } else {
         utils::get_logger()->warn("Failed to umount duplicate {}: {}", target,
                                   result.stderr_output);
+        break;
       }
     }
   }

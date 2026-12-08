@@ -9,7 +9,8 @@
 // - Commit hook checks if version.hpp.in changed since last commit
 //
 // Last updated: 2026-12-08 (mount-watch 修复源 inode 已 unlink 的 "//deleted" 陈旧 bind，
-//               auto-fix-all 清理失效/孤儿挂载，收敛 6000 级挂载点)
+//               auto-fix-all 清理失效/孤儿挂载；bind 幂等（不再叠层）、重复层清理、
+//               分片巡检 + 游标，收敛 6000 级挂载点)
 
 #define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@

@@ -20,7 +20,9 @@
 //   1 — one or more stale mounts were detected and cleaned
 //   2 — (reserved)
 //
-// Usage: am-mount-watch [--verbose]
+// Usage: am-mount-watch [--verbose] [--all]
+//   --verbose  per-path drift details
+//   --all      disable sharding (scan every AI user in one cycle)
 
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/config.hpp"
@@ -33,8 +35,10 @@
 #include "ai_mirror/utils/logger.hpp"
 #include "ai_mirror/utils/shell.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -382,6 +386,67 @@ int main(int argc, char *argv[]) {
   }
   logger->info("Found {} AI user(s) via .am_status", ai_users.size());
 
+  // 分片状态：游标在循环真正结束后才推进，所以中途被时间预算打断也不会
+  // 跳过节拍内的用户（跳过 = 永不覆盖）。
+  fs::path shard_cursor_path;
+  std::size_t shard_cursor = 0;
+  std::size_t shard_total = 0;
+  std::size_t shard_processed = 0;
+  bool sharded = false;
+  std::chrono::steady_clock::time_point shard_deadline{};
+
+  // ---------------------------------------------------------------------
+  // 分片巡检（P0-5）：单轮耗时必须远小于 timer 周期
+  //
+  // 全量一轮 = 每用户 (读状态 + 逐 target 比对 + 必要 mount/umount)。
+  // 595 个沙箱时一轮超过 5 min timer 与 TimeoutStartSec=10min，进程每轮被
+  // 杀在半路，游标不推进则永远覆盖不到全集（积压只增不减，98.7 实测）。
+  // 因此按固定分片推进并把游标持久化：每轮处理 shard 个用户，
+  // (cursor + shard) % total 递增，保证有限轮次覆盖全集。
+  // 判据是确定性事实（用户数、游标），不是活跃度阈值。
+  // --all 关闭分片（手动全量巡检用）。
+  // ---------------------------------------------------------------------
+  {
+    constexpr std::size_t kDefaultShard = 60;
+    shard_cursor_path = fs::path("/var/lib/ai-mirror/mount-watch.cursor");
+    const bool sweep_all =
+        std::find_if(argv + 1, argv + argc, [](const char *a) {
+          return std::string(a) == "--all";
+        }) != argv + argc;
+    if (sweep_all) {
+      logger->info("Sharding disabled (--all): scanning {} users",
+                   ai_users.size());
+    } else if (ai_users.size() > kDefaultShard) {
+      // 固定顺序是游标正确推进的前提（passwd 顺序会随账号增删漂移）
+      std::sort(ai_users.begin(), ai_users.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+      {
+        std::ifstream in(shard_cursor_path);
+        if (in) {
+          in >> shard_cursor;
+          if (in.fail())
+            shard_cursor = 0;
+        }
+      }
+      shard_total = ai_users.size();
+      shard_cursor %= shard_total;
+      const std::size_t take = std::min(kDefaultShard, shard_total);
+      std::vector<std::pair<std::string, fs::path>> shard;
+      shard.reserve(take);
+      for (std::size_t i = 0; i < take; ++i) {
+        shard.push_back(ai_users[(shard_cursor + i) % shard_total]);
+      }
+      logger->info("Sharding: users [{}, +{}) of {} ({} scheduled this cycle)",
+                   shard_cursor, take, shard_total, shard.size());
+      // 时间预算必须小于 timer 周期与 TimeoutStartSec，否则进程仍会被杀在
+      // 半路、游标停在中间。240s < 300s(timer) < 600s(TimeoutStartSec)。
+      shard_deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(240);
+      sharded = true;
+      ai_users = std::move(shard);
+    }
+  }
+
   // Per-cycle counters.  The summary line is the machine-checkable evidence
   // used by the logind-starvation regression (issue 9fa55bf5):
   // `linger_disable_calls=0` proves no D-Bus round-trip is made for users
@@ -396,6 +461,15 @@ int main(int argc, char *argv[]) {
   const auto cycle_start = std::chrono::steady_clock::now();
 
   for (const auto &[username, home_dir] : ai_users) {
+    // 时间预算在循环顶部判定：所有 continue 路径都已计入 shard_processed，
+    // 游标推进量与真实处理量严格一致（不跳用户，也不重复卡死）。
+    if (sharded && std::chrono::steady_clock::now() >= shard_deadline) {
+      logger->info("shard time budget reached after {} user(s); the rest "
+                   "continues next cycle",
+                   shard_processed);
+      break;
+    }
+    ++shard_processed;
     if (verbose) {
       logger->info("Checking user: {} (home: {})", username, home_dir.string());
     }
@@ -992,6 +1066,38 @@ int main(int argc, char *argv[]) {
     continue;
   }
 
+  if (sharded) {
+    const std::size_t next = (shard_cursor + shard_processed) % shard_total;
+    std::error_code ec;
+    fs::create_directories(shard_cursor_path.parent_path(), ec);
+    fs::path tmp = shard_cursor_path;
+    tmp += ".tmp";
+    bool saved = false;
+    {
+      std::ofstream out(tmp, std::ios::trunc);
+      if (out) {
+        out << next << "\n";
+        out.flush();
+        saved = static_cast<bool>(out);
+      }
+    }
+    if (saved) {
+      std::error_code rec;
+      fs::rename(tmp, shard_cursor_path, rec);
+      if (rec) {
+        logger->warn("Cannot persist shard cursor {}: {}",
+                     shard_cursor_path.string(), rec.message());
+        std::error_code rec2;
+        fs::remove(tmp, rec2);
+      } else {
+        logger->info("shard cursor advanced to {}/{} ({} scanned)", next,
+                     shard_total, shard_processed);
+      }
+    } else {
+      logger->warn("Cannot write shard cursor {}", tmp.string());
+    }
+  }
+
   if (stats.drift_users > 0) {
     logger->info("mount config drift: {} user(s), {} missing mount(s), "
                  "{} mode change(s) — run 'am update <project>' for each "
@@ -1004,9 +1110,10 @@ int main(int argc, char *argv[]) {
                                std::chrono::steady_clock::now() - cycle_start)
                                .count();
   logger->info("am-mount-watch finished (no unmounts performed): "
-               "users={} linger_disable_calls={} linger_disabled={} "
+               "users={} of {} linger_disable_calls={} linger_disabled={} "
                "elapsed={:.1f}s",
-               ai_users.size(), stats.linger_disable_calls,
-               stats.linger_disabled, elapsed_s);
+               sharded ? shard_processed : ai_users.size(),
+               sharded ? shard_total : ai_users.size(),
+               stats.linger_disable_calls, stats.linger_disabled, elapsed_s);
   return 0;
 }

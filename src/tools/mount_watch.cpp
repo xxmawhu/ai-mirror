@@ -78,7 +78,7 @@ static bool persist_state(const std::string &username, const fs::path &home_dir,
                               username);
     return true;
   }
-  return persist_state(username, home_dir, prefix);
+  return core::UserManager::update_state_mounts(username, home_dir, prefix);
 }
 
 /// Lazy detach one mount layer.  Returns true when the mount is gone

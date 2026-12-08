@@ -11,7 +11,8 @@
 // Last updated: 2026-12-08 (mount-watch 修复源 inode 已 unlink 的 "//deleted" 陈旧 bind，
 //               auto-fix-all 清理失效/孤儿挂载；bind 幂等（不再叠层）、重复层清理、
 //               分片巡检 + 游标，收敛 6000 级挂载点；bind 源改按同设备 root="/" 基准重建，
-//               修复 .gitconfig 恢复失败，新增配置外挂载剪枝与 --dry-run 只读检测)
+//               修复 .gitconfig 恢复失败，新增配置外挂载剪枝与 --dry-run 只读检测；
+//               修复 persist_state 自递归导致 --dry-run 外巡检占满单核空转)
 
 #define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@

@@ -77,4 +77,20 @@ inline bool is_virtual_source(const std::string &source,
   return is_virtual_source_fallback(source);
 }
 
+/// 去除 bind 源路径末尾的内核 "//deleted" 标记。
+///
+/// /proc/self/mountinfo 在 bind 源 inode 被 unlink 后于 root 字段追加该标记。
+/// 返回去掉标记后的原路径；调用方据此判断重挂或卸载。
+/// @param path 待处理的绝对源路径，命中时原地修改
+/// @return 命中并去除标记返回 true，否则 false
+inline bool strip_deleted_bind_marker(std::string &path) {
+  static const std::string marker = "//deleted";
+  if (path.size() >= marker.size() &&
+      path.compare(path.size() - marker.size(), marker.size(), marker) == 0) {
+    path.erase(path.size() - marker.size());
+    return true;
+  }
+  return false;
+}
+
 } // namespace ai_mirror::core

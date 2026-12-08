@@ -46,6 +46,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -659,6 +660,10 @@ int main(int argc, char *argv[]) {
     // stale source paths (e.g., legacy files written without fstype or
     // before mountinfo-based path resolution).
     std::unordered_map<std::string, std::string> mountinfo_sources;
+    // Targets whose bind source inode was unlinked ("//deleted" in the
+    // mountinfo root field).  Target stat() may still succeed, so this must be
+    // checked before the liveness layers.
+    std::unordered_set<std::string> deleted_source_targets;
     {
       std::ifstream mi("/proc/self/mountinfo");
       if (mi) {
@@ -697,7 +702,14 @@ int main(int argc, char *argv[]) {
           auto pit = parent_targets.find(c.parent_id);
           if (pit != parent_targets.end() && !c.root.empty() &&
               c.root[0] == '/') {
-            mountinfo_sources[c.target] = pit->second + c.root;
+            std::string abs_source = pit->second + c.root;
+            // Kernel marks an unlinked bind source with a trailing
+            // "//deleted".  Record the event and recover the original path so
+            // the stale mount can be remounted from the current source.
+            if (core::strip_deleted_bind_marker(abs_source)) {
+              deleted_source_targets.insert(c.target);
+            }
+            mountinfo_sources[c.target] = abs_source;
           }
         }
       }
@@ -706,6 +718,39 @@ int main(int argc, char *argv[]) {
     for (const auto &mi : expected_mounts) {
       fs::path target(mi.target);
       fs::path source(mi.source);
+
+      // ================================================================
+      // Layer 0: Unlinked bind source ("//deleted" in mountinfo root)
+      // ================================================================
+      // When the source is replaced atomically (tmp+mv) or deleted, the
+      // kernel keeps the mount on the old inode and marks the mountinfo root
+      // field with "//deleted".  The target may still stat() successfully, so
+      // the liveness layers below would miss it.  Remount from the recovered
+      // source when it exists; otherwise unmount the unreachable mount.
+      if (deleted_source_targets.count(mi.target)) {
+        auto mit = mountinfo_sources.find(mi.target);
+        fs::path recovered =
+            (mit != mountinfo_sources.end()) ? fs::path(mit->second) : source;
+        logger->warn("  stale source (unlinked inode): {} (src: {})", mi.target,
+                     recovered.string());
+        if (source_exists(recovered) &&
+            safe_remount(recovered, target, mi.read_only)) {
+          logger->info("  remounted (deleted-source fix): {} -> {}",
+                       recovered.string(), mi.target);
+          core::UserManager::update_state_mounts(username, home_dir, prefix);
+        } else {
+          auto um = utils::exec_safe({"umount", "-l", mi.target});
+          if (um.exit_code == 0) {
+            logger->info("  unmounted unrecoverable stale mount: {}",
+                         mi.target);
+            core::UserManager::update_state_mounts(username, home_dir, prefix);
+          } else {
+            logger->warn("  failed to unmount stale mount {}: {}", mi.target,
+                         um.stderr_output);
+          }
+        }
+        continue;
+      }
 
       // ================================================================
       // Layer 1: Target liveness check (ALL mounts, all filesystems)

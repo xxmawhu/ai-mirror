@@ -2749,6 +2749,29 @@ int cmd_health([[maybe_unused]] bool verbose) {
     }
   }
 
+  // Mount-table size observability (issue 20261208_mount-overload).
+  // The reported regression target after collapsing per-file binds is
+  // < 200 mount units on a host running ai-mirror.  This is an advisory
+  // warning only — it never unmounts anything.
+  {
+    std::ifstream mountinfo("/proc/self/mountinfo");
+    std::size_t total = 0;
+    std::string line;
+    while (std::getline(mountinfo, line))
+      ++total;
+    // [regression-guard] threshold source: server-manager issue
+    // c09a76a6-5bd0-4abf-86dd-2ea98aff365e ("... 数量 < 200").
+    constexpr std::size_t kMountTableWarnThreshold = 200;
+    if (total > kMountTableWarnThreshold) {
+      std::cout << "[WARN] mount table has " << total << " entries (> "
+                << kMountTableWarnThreshold
+                << "); per-file bind mounts likely need collapsing"
+                << std::endl;
+    } else {
+      std::cout << "[INFO] mount table entries: " << total << std::endl;
+    }
+  }
+
   if (statuses.empty()) {
     std::cout << "No mounts to check." << std::endl;
     return 0;
@@ -3402,6 +3425,22 @@ int cmd_auto_fix_all(bool verbose) {
   if (!utils::is_root()) {
     std::cerr << "ai-mirror auto-fix-all requires root privileges" << std::endl;
     return 1;
+  }
+
+  // Step 0: Unmount definitively stale binds before health_check() runs.
+  // These are mounts whose bind source inode was unlinked ("//deleted"), whose
+  // reconstructed source no longer exists, or whose home directory was
+  // removed (orphaned sandbox).  They cannot be repaired by remounting and
+  // would otherwise stay in the kernel mount table forever.
+  {
+    daemon::MountCleaner cleaner(ctx.config.user.prefix);
+    auto stale = cleaner.find_stale_mounts();
+    if (!stale.empty()) {
+      std::cout << "Found " << stale.size() << " stale mount(s), unmounting."
+                << std::endl;
+      int cleaned = cleaner.force_cleanup(stale);
+      std::cout << "Unmounted " << cleaned << " stale mount(s)." << std::endl;
+    }
   }
 
   // Step 1: Get all unhealthy mounts (including stale mounts with inode

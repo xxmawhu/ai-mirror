@@ -210,33 +210,30 @@ static bool do_bind_mount(const fs::path &source, const fs::path &target,
 static bool safe_remount(const fs::path &source, const fs::path &target,
                          bool read_only) {
   // 先确认旧层已全部剥离再 bind：只要残留一层，新 bind 就是叠层（P0-4 的
-  // 根因），残留时按 fail-closed 报告失败而不是继续放大挂载数。
+  // 根因）。但有两类层按路径剥离不掉：源 inode 被替换后内核保留的
+  // `//deleted` 层，以及挂载钉在已解链 dentry 上的层（路径已解析不到该挂载，
+  // umount2 恒返回 EINVAL，被 lazy_umount 当作已卸载）。对这类残留层只能在
+  // 其上重建一层：内容立即恢复，残留层占 1 个 mount unit，重启后回收。
   //
-  // 例外：残留层是 `//deleted` 陈旧层时不可剥离（路径已不指向该挂载），
-  // 剥离只会把上层有效 bind 拆掉、把 target 退回底层空文件（2026-12-09
-  // 实测：`.gitconfig`/`.profile` 变成 0 字节）。这种情况直接在陈旧层之上
-  // 重建一层，内容立即恢复；陈旧层占用一个 mount unit，重启后自然消失。
+  // target 内容已与源一致（size+mtime 相同）时直接跳过重建，否则每轮都会在
+  // 残留层上继续叠层（2026-12-09 实测：collapse 拆掉有效层后 target 退回
+  // 0 字节，Layer 0 每轮重复重建）。
   const std::string tgt = target.string();
   int dead = 0;
   const int total = count_layers(tgt, &dead);
-  if (dead > 0) {
-    // 陈旧层之上若已有有效层且内容与源一致，重建只会多叠一层（每轮 +1 层，
-    // 永不收敛）。size+mtime 与源一致即内容有效，直接跳过。
-    if (same_file_meta(source, target)) {
-      utils::get_logger()->debug("  keep existing valid layer over //deleted "
-                                 "(total={}, deleted={}): {}",
-                                 total, dead, tgt);
-      return true;
-    }
-    utils::get_logger()->info("  rebinding over unremovable //deleted layer "
-                              "(total={}, deleted={}): {}",
-                              total, dead, tgt);
-    return do_bind_mount(source, target, read_only);
+  if (total > 0 && same_file_meta(source, target)) {
+    utils::get_logger()->debug("  keep existing layer (content matches source, "
+                               "total={}, deleted={}): {}",
+                               total, dead, tgt);
+    return true;
   }
-  if (detach_all_layers(tgt, total) != 0) {
-    utils::get_logger()->error("  remount skipped, old layers not detached: {}",
-                               tgt);
-    return false;
+  const int remaining = detach_all_layers(tgt, total);
+  if (remaining != 0) {
+    // [log-review] warn:降级自error——残留层不可剥离，但已在其上重建有效
+    // 挂载保证内容正确，不阻断整轮巡检。
+    utils::get_logger()->warn(
+        "  rebinding over {} unremovable layer(s) (deleted={}): {}", remaining,
+        dead, tgt);
   }
   return do_bind_mount(source, target, read_only);
 }
@@ -1078,16 +1075,6 @@ int main(int argc, char *argv[]) {
         continue;
       }
       const bool ro = mountinfo_readonly[tgt];
-      int dead = 0;
-      const int total = count_layers(tgt, &dead);
-      if (dead > 0) {
-        // 陈旧层按路径不可剥离：detach 只会拆掉上层有效 bind，把 target 退回
-        // 底层空文件。保留现状，由 Layer 0 在陈旧层之上重建有效挂载。
-        logger->debug("  skip collapse: {} of {} layer(s) are unremovable "
-                      "//deleted at {}",
-                      dead, total, tgt);
-        continue;
-      }
       logger->warn("  duplicate mount layers={} at {} -> collapsing to one",
                    layers, tgt);
       const int remaining = detach_all_layers(tgt, layers);
@@ -1095,8 +1082,25 @@ int main(int argc, char *argv[]) {
         logger->info("  collapsed duplicate layers: {} ({} -> 1)", tgt, layers);
         stats.dup_collapsed++;
         persist_state(username, home_dir, prefix);
+        continue;
+      }
+      // 残留层钉在已解链 dentry 上（umount2 恒 EINVAL，被 lazy_umount 当作
+      // 已卸载），按路径剥离只能拆掉上层有效 bind、把 target 退回空文件。
+      // 内容已正确就保留现状；否则在残留层之上重建一层恢复内容。
+      if (same_file_meta(src, tgt)) {
+        logger->debug("  keep content over {} unremovable layer(s): {}",
+                      remaining, tgt);
+        continue;
+      }
+      if (do_bind_mount(src, tgt, ro)) {
+        // [log-review] warn:降级自error——残留层不可剥离但内容已重建，不阻断
+        // 整轮巡检；dup_collapsed 只统计真正收敛到 1 层的 target。
+        logger->warn("  rebound over {} unremovable layer(s): {}", remaining,
+                     tgt);
+        persist_state(username, home_dir, prefix);
       } else {
-        logger->error("  collapse failed, target needs repair next cycle: {}",
+        logger->error("  collapse failed, target left with unremovable "
+                      "layer(s): {}",
                       tgt);
       }
     }

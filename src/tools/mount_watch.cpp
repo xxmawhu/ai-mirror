@@ -340,6 +340,17 @@ static bool source_exists(const fs::path &source) {
   return ::stat(source.c_str(), &st) == 0;
 }
 
+/// 一次性权限状态台账的指纹：主用户 + UID + 期望组列表。
+/// 任一变化（换主用户、改 [ai-user] groups、账号重建换了 UID）都需要重新
+/// 执行一次组核对/ACL/锁定，因此必须进指纹。
+static std::string enforce_fingerprint(const std::string &main_user, uid_t uid,
+                                       const std::vector<std::string> &groups) {
+  std::string fp = main_user + "|" + std::to_string(uid);
+  for (const auto &g : groups)
+    fp += "|" + g;
+  return fp;
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -536,10 +547,10 @@ int main(int argc, char *argv[]) {
   } stats;
   const auto cycle_start = std::chrono::steady_clock::now();
 
-  // /tmp 的 named-user ACL 快照。`setfacl -m` 会重写 /tmp 的整份 ACL（当前
-  // 约 600 条 user 条目），每轮对每个用户重复写是纯冗余，且每次都要
-  // fork+exec。这里每轮读一次权威 ACL，只对缺失或非 r-x 的用户执行；
-  // getfacl 读不到时不假设状态，退回逐用户设置（原行为）。
+  // /tmp 是 tmpfs（重启即清空 ACL），且 AI 用户可能自助改回，故 ACL 不能
+  // 落台账永久跳过。这里每轮读一次权威 ACL（1 次 getfacl，实测 0.05 s），
+  // 只对缺失或非 r-x 的用户执行 setfacl；读不到时不假设状态，退回逐用户
+  // 设置（原行为）。
   std::unordered_set<std::string> tmp_acl_ready;
   bool tmp_acl_known = false;
   if (!g_dry_run) {
@@ -564,6 +575,25 @@ int main(int argc, char *argv[]) {
         tmp_acl_ready.insert(
             line.substr(user_prefix.size(), sep - user_prefix.size()));
       }
+    }
+  }
+
+  // 每用户的一次性权限状态（组核对 / /tmp ACL / systemd --user 锁定 /
+  // linger）落台账：指纹不变即整段跳过，避免每轮重复 pkill 与 setfacl。
+  // 台账只记录本工具已做过什么，不做每轮全量权限巡检（2026-12-09 用户
+  // 原则：定时任务职责是把自身 CPU 占用降到最低）。
+  const fs::path enforce_ledger_path =
+      fs::path("/var/lib/ai-mirror/mount-watch-enforce.tsv");
+  std::unordered_map<std::string, std::string> enforce_ledger;
+  bool enforce_ledger_dirty = false;
+  {
+    std::ifstream in(enforce_ledger_path);
+    std::string line;
+    while (std::getline(in, line)) {
+      const auto tab = line.find('\t');
+      if (tab == std::string::npos)
+        continue;
+      enforce_ledger.emplace(line.substr(0, tab), line.substr(tab + 1));
     }
   }
 
@@ -603,75 +633,95 @@ int main(int argc, char *argv[]) {
           fs::path(utils::get_home_dir(main_user)) / ".ai-mirror.toml";
       std::error_code ec;
       if (fs::exists(user_cfg, ec)) {
-        try {
-          auto uc = core::ConfigParser::load(user_cfg);
-          if (!uc.ai_user.groups.empty()) {
-            user_group_config = uc.ai_user.groups;
-            logger->info("Loaded [ai-user] groups from {}: {} group(s)",
-                         user_cfg.string(), user_group_config.size());
-          }
-        } catch (const std::exception &e) {
+        // ConfigParser::load 内部已捕获 TOML 解析异常并置 loaded=false，
+        // 这里无需再包 try/catch（原封装是无效兜底）。
+        auto uc = core::ConfigParser::load(user_cfg);
+        if (uc.loaded && !uc.ai_user.groups.empty()) {
+          user_group_config = uc.ai_user.groups;
+          logger->info("Loaded [ai-user] groups from {}: {} group(s)",
+                       user_cfg.string(), user_group_config.size());
+        } else if (!uc.loaded && !uc.load_error.empty()) {
           logger->warn("Failed to load {}, using system defaults: {}",
-                       user_cfg.string(), e.what());
+                       user_cfg.string(), uc.load_error);
         }
       }
       cached_main_user = main_user;
     }
 
-    // dry-run 只做检测：组/TMP ACL/systemd --user/linger 都是副作用操作
+    // dry-run 只做检测：组/TMP ACL/systemd --user/linger 都是副作用操作。
+    // 昂贵的一次性权限状态（组核对 / setfacl / pkill）落台账
+    // /var/lib/ai-mirror/mount-watch-enforce.tsv：指纹（主用户 + UID + 期望
+    // 组列表）不变即跳过（2026-12-09 用户原则：定时任务职责是把自身 CPU
+    // 占用降到最低，不需要每次都 pkill、每次都配置权限）。
+    // 廉价且可被自助改回的状态每轮仍校验：drop-in 文件（1 次 stat + 小文件
+    // 读）与 linger 标记（1 次 stat）。二者被改回会直接复活 systemd --user
+    // 与 session scope，代价远高于这两次 stat。
     if (!g_dry_run) {
-      // ── Group audit & reconciliation ───────────────────────────────────
-      // Reconcile AI user's supplementary groups against the configured
-      // groups from .ai-mirror.toml [ai-user] groups.
-      // This cleans up unauthorized group memberships (e.g. 'ai-mirror',
-      // other AI users' imaxx_* groups) and adds any missing groups.
-      // Runs on every mount-watch cycle for continuous compliance.
-      if (!main_user.empty()) {
-        int grp_changes = utils::reconcile_ai_user_groups(username, main_user,
-                                                          user_group_config);
-        if (grp_changes > 0) {
-          logger->info("  user {}: reconciled {} group change(s)", username,
-                       grp_changes);
-        } else if (grp_changes < 0) {
-          logger->warn("  user {}: group reconciliation failed (main='{}')",
-                       username, main_user);
-        }
-      } else {
-        logger->debug("  user {}: no main_user in .am_status, skipping group "
-                      "reconciliation",
-                      username);
-      }
-
-      // ── /tmp/ ACL lockdown ───────────────────────────────────────────────
-      // AI users must NOT have write permission on /tmp/ to prevent them from
-      // using it as a working directory and filling up the tmpfs/disk.
-      // This also enforces the project's "禁止 /tmp/ 目录操作" hard rule
-      // (root.md Section 11).
-      //
-      // The ACL is set as: u:{ai_user}:r-x (read + execute, no write)
-      // This replaces the default rwx for the user with read-only.
-      // setfacl -m modifies the ACL; -x removes entries.
-      // 只有 ACL 快照缺失该用户（或快照不可读）时才写：一次 -m 会重写
-      // /tmp 整份 ACL，已合规的用户重复写无意义。
-      const bool acl_ready =
-          tmp_acl_known && tmp_acl_ready.find(username) != tmp_acl_ready.end();
-      if (!acl_ready) {
-        auto acl_result = utils::exec_safe(
-            "setfacl", {"setfacl", "-m", "u:" + username + ":r-x", "/tmp"}, 5);
-        if (acl_result.exit_code == 0) {
-          tmp_acl_ready.insert(username);
-          logger->info("  user {}: /tmp/ ACL set to r-x (write blocked)",
-                       username);
+      uid_t enforce_uid = 0;
+      if (user_info)
+        enforce_uid = user_info->uid;
+      else if (struct passwd *pw = getpwnam(username.c_str()))
+        enforce_uid = pw->pw_uid;
+      const std::string enforce_fp =
+          enforce_fingerprint(main_user, enforce_uid, user_group_config);
+      const auto ledger_it = enforce_ledger.find(username);
+      const bool already_enforced =
+          ledger_it != enforce_ledger.end() && ledger_it->second == enforce_fp;
+      bool enforce_ok = true;
+      if (!already_enforced) {
+        // ── Group audit & reconciliation ───────────────────────────────────
+        // Reconcile AI user's supplementary groups against the configured
+        // groups from .ai-mirror.toml [ai-user] groups.
+        // This cleans up unauthorized group memberships (e.g. 'ai-mirror',
+        // other AI users' imaxx_* groups) and adds any missing groups.
+        // 每用户只在此指纹首次出现时执行一次；失败不记台账，下一轮重试。
+        if (!main_user.empty()) {
+          int grp_changes = utils::reconcile_ai_user_groups(username, main_user,
+                                                            user_group_config);
+          if (grp_changes > 0) {
+            logger->info("  user {}: reconciled {} group change(s)", username,
+                         grp_changes);
+          } else if (grp_changes < 0) {
+            enforce_ok = false;
+            logger->warn("  user {}: group reconciliation failed (main='{}')",
+                         username, main_user);
+          }
         } else {
-          logger->warn("  user {}: /tmp/ ACL set failed: {}", username,
-                       acl_result.stderr_output);
+          logger->debug("  user {}: no main_user in .am_status, skipping group "
+                        "reconciliation",
+                        username);
         }
       }
 
-      // ── systemd --user lockdown (continuous enforcement) ──────────────
-      // Maintain the systemd --user restriction for AI users on every
-      // mount-watch cycle. This is the watchdog counterpart of the same
-      // logic in do_configure() (commands.cpp).
+      // ── /tmp/ ACL lockdown（每轮按快照补，不进台账） ───────────────────────────────────────────────
+        // AI users must NOT have write permission on /tmp/ to prevent them from
+        // using it as a working directory and filling up the tmpfs/disk.
+        // This also enforces the project's "禁止 /tmp/ 目录操作" hard rule
+        // (root.md Section 11).
+        //
+        // The ACL is set as: u:{ai_user}:r-x (read + execute, no write)
+        // This replaces the default rwx for the user with read-only.
+        // setfacl -m modifies the ACL; -x removes entries.
+        // /tmp 是 tmpfs，重启后 ACL 消失；快照里缺失即补写。
+        {
+          auto acl_result = utils::exec_safe(
+              "setfacl", {"setfacl", "-m", "u:" + username + ":r-x", "/tmp"},
+              5);
+          if (acl_result.exit_code == 0) {
+            logger->info("  user {}: /tmp/ ACL set to r-x (write blocked)",
+                         username);
+          } else {
+            enforce_ok = false;
+            logger->warn("  user {}: /tmp/ ACL set failed: {}", username,
+                         acl_result.stderr_output);
+          }
+        }
+      }
+
+      // ── systemd --user lockdown（每轮校验，代价 1 次 stat + 小文件读） ──
+      // Maintain the systemd --user restriction for AI users. This is the
+      // watchdog counterpart of the same logic in do_configure()
+      // (commands.cpp).
       //
       // The drop-in overrides ExecStart of user@<UID>.service to /bin/false,
       // preventing the systemd user instance from starting. Combined with
@@ -753,7 +803,8 @@ int main(int argc, char *argv[]) {
             if (!ec) {
               std::ofstream ofs(conf);
               if (ofs) {
-                ofs << "# Managed by ai-mirror (mount_watch): disable systemd "
+                ofs << "# Managed by ai-mirror (mount_watch): disable "
+                       "systemd "
                        "--user\n";
                 ofs << "# for " << username << " (UID " << uid_str << ")\n";
                 ofs << "[Unit]\n";
@@ -775,37 +826,47 @@ int main(int argc, char *argv[]) {
             utils::exec_safe("systemctl", {"daemon-reload"}, 30);
           }
 
-          // Kill any running systemd --user via pkill (bypasses polkit).
-          // systemctl kill uses DBus KillUnit() which requires polkit
-          // authentication; it fails in non-interactive contexts even for
-          // root. pkill sends signal via kill() syscall directly.
-          //
-          // 只有用户管理器私有 socket 存在时才可能有进程可杀：
-          // /run/user/<uid>/systemd/private 由 user manager 创建，AI 用户的
-          // 管理器被 dropin 禁用后不会创建（2026-12-09 实测 AI 样本均无该
-          // 目录）。无条件 pkill 每次都要扫全部 /proc（实测 0.25-0.32 s，
-          // 60 用户/轮约 17 s）。socket 状态不可判定时按原行为执行。
-          const fs::path um_socket =
-              fs::path("/run/user") / uid_str / "systemd" / "private";
-          std::error_code um_ec;
-          const bool um_present = fs::exists(um_socket, um_ec);
-          if (um_ec || um_present) {
-            auto pkill_result = utils::exec_safe(
-                "pkill", {"pkill", "-9", "-u", uid_str, "-f", "systemd --user"},
-                5);
-            if (pkill_result.exit_code == 0) {
-              logger->info("  user {}: killed systemd --user (UID {})",
-                           username, uid_str);
+          // 台账已记录同一指纹时不再 pkill：drop-in 已把 user@ 管理器
+          // 的 ExecStart 换成 /bin/false，管理器根本无法启动，无需每轮
+          // 扫全表。首次接管（指纹新增/变化）仍立即清理现场。
+          if (!already_enforced) {
+            // Kill any running systemd --user via pkill (bypasses polkit).
+            // systemctl kill uses DBus KillUnit() which requires polkit
+            // authentication; it fails in non-interactive contexts even for
+            // root. pkill sends signal via kill() syscall directly.
+            //
+            // 只有用户管理器私有 socket 存在时才可能有进程可杀：
+            // /run/user/<uid>/systemd/private 由 user manager 创建，AI 用户的
+            // 管理器被 dropin 禁用后不会创建（2026-12-09 实测 AI 样本均无该
+            // 目录）。无条件 pkill 每次都要扫全部 /proc（实测 0.25-0.32 s，
+            // 60 用户/轮约 17 s）。socket 状态不可判定时按原行为执行。
+            const fs::path um_socket =
+                fs::path("/run/user") / uid_str / "systemd" / "private";
+            std::error_code um_ec;
+            const bool um_present = fs::exists(um_socket, um_ec);
+            if (um_ec || um_present) {
+              auto pkill_result = utils::exec_safe(
+                  "pkill",
+                  {"pkill", "-9", "-u", uid_str, "-f", "systemd --user"}, 5);
+              if (pkill_result.exit_code == 0) {
+                logger->info("  user {}: killed systemd --user (UID {})",
+                             username, uid_str);
+              }
             }
           }
 
-          // Ensure linger is disabled, but only when logind actually records a
-          // linger marker for this user.  /var/lib/systemd/linger/<user> is the
-          // authoritative state file; calling `loginctl disable-linger` for
-          // users that never lingered costs one D-Bus round-trip to login1 per
-          // user per cycle (25s each when logind is degraded, which made a full
-          // 547-user cycle take ~42min).  A short explicit timeout bounds the
-          // worst case even for genuine linger users when login1 is stuck.
+          // Ensure linger is disabled, but only when logind actually records
+          // a linger marker for this user.  /var/lib/systemd/linger/<user> is
+          // the authoritative state file; calling `loginctl disable-linger`
+          // for users that never lingered costs one D-Bus round-trip to
+          // login1 per user per cycle (25s each when logind is degraded,
+          // which made a full 547-user cycle take ~42min).  A short explicit
+          // timeout bounds the worst case even for genuine linger users when
+          // login1 is stuck.
+          //
+          // 这一项不进台账：AI 用户可自助 enable-linger，被改回就会复活
+          // session scope（本机 497 个 failed session-*.scope 的来源），
+          // 而校验代价只是 1 次 stat，必须每轮做。
           if (core::is_linger_enabled(username)) {
             stats.linger_disable_calls++;
             auto linger = utils::exec_safe(
@@ -814,6 +875,7 @@ int main(int argc, char *argv[]) {
               stats.linger_disabled++;
               logger->info("  user {}: lingering disabled", username);
             } else {
+              enforce_ok = false;
               // [log-review] warn:降级自error——单个用户 disable-linger
               // 失败不阻断整轮巡检
               logger->warn("  user {}: disable-linger failed rc={}: {}",
@@ -821,6 +883,10 @@ int main(int argc, char *argv[]) {
             }
           }
         }
+      }
+      if (enforce_ok) {
+        enforce_ledger[username] = enforce_fp;
+        enforce_ledger_dirty = true;
       }
     }
 
@@ -1117,11 +1183,19 @@ int main(int argc, char *argv[]) {
     // process, so every path would point at /root.
     std::unordered_map<std::string, bool> configured;
     bool have_config = false;
+    // 同一份 .ai-mirror.toml 一轮内被多个用户复用（主用户配置被所有用户
+    // 引用，项目配置也常重复）。进程级缓存避免每用户重复解析 TOML 并重复
+    // 输出 key 探测日志。
+    static std::unordered_map<std::string, core::Config> config_cache;
     auto merge_config = [&](const fs::path &path) {
       std::error_code cec;
       if (path.empty() || !fs::exists(path, cec))
         return;
-      auto cfg = core::ConfigParser::load(path);
+      const std::string key = path.string();
+      auto cit = config_cache.find(key);
+      if (cit == config_cache.end())
+        cit = config_cache.emplace(key, core::ConfigParser::load(path)).first;
+      const core::Config &cfg = cit->second;
       if (!cfg.loaded ||
           (cfg.mount.raw_paths.empty() && cfg.mount.raw_write_paths.empty()))
         return;
@@ -1250,6 +1324,36 @@ int main(int argc, char *argv[]) {
       }
     } else {
       logger->warn("Cannot write shard cursor {}", tmp.string());
+    }
+  }
+
+  // 台账原子落盘（tmp + rename）：只在本轮确实新增/更新了用户时才写。
+  if (enforce_ledger_dirty && !g_dry_run) {
+    std::error_code ec;
+    fs::create_directories(enforce_ledger_path.parent_path(), ec);
+    fs::path ledger_tmp = enforce_ledger_path;
+    ledger_tmp += ".tmp";
+    bool saved = false;
+    {
+      std::ofstream out(ledger_tmp, std::ios::trunc);
+      if (out) {
+        for (const auto &[user, fp] : enforce_ledger)
+          out << user << '\t' << fp << '\n';
+        out.flush();
+        saved = static_cast<bool>(out);
+      }
+    }
+    if (saved) {
+      std::error_code rec;
+      fs::rename(ledger_tmp, enforce_ledger_path, rec);
+      if (rec) {
+        logger->warn("Cannot persist enforce ledger {}: {}",
+                     enforce_ledger_path.string(), rec.message());
+        std::error_code rec2;
+        fs::remove(ledger_tmp, rec2);
+      }
+    } else {
+      logger->warn("Cannot write enforce ledger {}", ledger_tmp.string());
     }
   }
 

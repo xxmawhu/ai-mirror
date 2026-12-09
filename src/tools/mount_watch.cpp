@@ -112,13 +112,19 @@ static int detach_all_layers(const std::string &target, int max_layers) {
   return core::mount_layer_count(target);
 }
 
-/// 判断两个文件的大小与 mtime 是否一致（bind
-/// 源被替换时用于判定内容是否仍有效）。
+/// 判断 target 与 bind 源的内容是否等价（大小 + mtime）。
+///
+/// 空文件按等价处理：0 字节没有内容可陈旧。BeeGFS 的 bind 层不保证继承
+/// mtime（同 inode 也会出现不同 mtime），若按 mtime 判定，`.hushlogin` 这类
+/// 空文件每轮都被判「不一致」，在不可剥离的残留层上反复重建，层数无界增长
+/// （2026-12-09 实测 `dev/pylib/crpyto_module/.hushlogin` 叠到 3 层）。
 static bool same_file_meta(const fs::path &a, const fs::path &b) {
   struct stat sa, sb;
   if (::stat(a.c_str(), &sa) != 0 || ::stat(b.c_str(), &sb) != 0)
     return false;
-  return sa.st_size == sb.st_size && sa.st_mtime == sb.st_mtime;
+  if (sa.st_size != sb.st_size)
+    return false;
+  return sa.st_size == 0 || sa.st_mtime == sb.st_mtime;
 }
 
 /// 统计 target 上的挂载层数与其中 root 标记为 `//deleted` 的陈旧层数。
@@ -196,10 +202,13 @@ static bool do_bind_mount(const fs::path &source, const fs::path &target,
   return true;
 }
 
+/// safe_remount 的结果：done=已重建；already_valid=内容已与源一致、未做动作；
+/// failed=重建失败。
+enum class RemountResult { done, already_valid, failed };
+
 /// Safely remount a stale bind mount.
 /// 1. Lazy umount (detaches from namespace, keeps alive for open fds)
 /// 2. Bind mount with current source
-/// Returns true on success.
 ///
 /// Safe under all conditions:
 /// - Lazy umount never blocks and never fails on stale mounts (kernel drops
@@ -207,17 +216,17 @@ static bool do_bind_mount(const fs::path &source, const fs::path &target,
 /// - New bind mount creates a fresh mapping to the current source inode
 /// - Processes with old fds continue accessing old data (standard Linux
 ///   lazy-umount semantics, no data-loss risk)
-static bool safe_remount(const fs::path &source, const fs::path &target,
-                         bool read_only) {
+static RemountResult safe_remount(const fs::path &source,
+                                  const fs::path &target, bool read_only) {
   // 先确认旧层已全部剥离再 bind：只要残留一层，新 bind 就是叠层（P0-4 的
   // 根因）。但有两类层按路径剥离不掉：源 inode 被替换后内核保留的
   // `//deleted` 层，以及挂载钉在已解链 dentry 上的层（路径已解析不到该挂载，
   // umount2 恒返回 EINVAL，被 lazy_umount 当作已卸载）。对这类残留层只能在
   // 其上重建一层：内容立即恢复，残留层占 1 个 mount unit，重启后回收。
   //
-  // target 内容已与源一致（size+mtime 相同）时直接跳过重建，否则每轮都会在
-  // 残留层上继续叠层（2026-12-09 实测：collapse 拆掉有效层后 target 退回
-  // 0 字节，Layer 0 每轮重复重建）。
+  // target 内容已与源一致（空文件按等价处理，见 same_file_meta）时直接跳过
+  // 重建，否则每轮都会在残留层上继续叠层（2026-12-09 实测：collapse 拆掉有效
+  // 层后 target 退回 0 字节，Layer 0 每轮重复重建）。
   const std::string tgt = target.string();
   int dead = 0;
   const int total = count_layers(tgt, &dead);
@@ -225,17 +234,19 @@ static bool safe_remount(const fs::path &source, const fs::path &target,
     utils::get_logger()->debug("  keep existing layer (content matches source, "
                                "total={}, deleted={}): {}",
                                total, dead, tgt);
-    return true;
+    return RemountResult::already_valid;
   }
   const int remaining = detach_all_layers(tgt, total);
+  if (!do_bind_mount(source, target, read_only))
+    return RemountResult::failed;
   if (remaining != 0) {
     // [log-review] warn:降级自error——残留层不可剥离，但已在其上重建有效
     // 挂载保证内容正确，不阻断整轮巡检。
     utils::get_logger()->warn(
-        "  rebinding over {} unremovable layer(s) (deleted={}): {}", remaining,
+        "  rebound over {} unremovable layer(s) (deleted={}): {}", remaining,
         dead, tgt);
   }
-  return do_bind_mount(source, target, read_only);
+  return RemountResult::done;
 }
 
 /// Expand a raw [mount].paths / write_paths entry against the MAIN USER's home
@@ -1113,12 +1124,20 @@ int main(int argc, char *argv[]) {
       // case the caller decides whether to drop the mount.
       auto repair = [&](const char *reason) -> bool {
         fs::path src = resolve_target_source(mi.target, mi.source);
-        logger->warn("  {}: {} (src: {})", reason, mi.target,
-                     src.empty() ? mi.source : src.string());
-        if (src.empty())
+        if (src.empty()) {
+          logger->warn("  {}: {} (src: {})", reason, mi.target, mi.source);
           return false;
-        if (!safe_remount(src, target, mi.read_only))
+        }
+        const RemountResult res = safe_remount(src, target, mi.read_only);
+        if (res == RemountResult::failed)
           return false;
+        if (res == RemountResult::already_valid) {
+          // [log-review] debug：陈旧标记仍在但内容已与源一致，无动作，不虚报
+          // repaired。
+          logger->debug("  already valid, nothing to do ({}): {}", reason,
+                        mi.target);
+          return true;
+        }
         logger->info("  remounted ({}): {} -> {}", reason, src.string(),
                      mi.target);
         stats.repaired++;

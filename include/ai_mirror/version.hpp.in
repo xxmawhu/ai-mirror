@@ -23,7 +23,10 @@
 //               按每轮 getfacl 快照补写（tmpfs 重启清空），linger 与 drop-in
 //               每轮 stat 校验）；不可按路径剥离的残留层（`//deleted` 或钉在
 //               已解链 dentry 上）改为其上重建，不再拆掉有效挂载（修复 dotfile
-//               变 0 字节）；内容已与源一致时跳过重建，避免每轮叠层）
+//               变 0 字节）；内容已与源一致时跳过重建，避免每轮叠层；
+//               空文件（0 字节）按内容等价处理，修复 `.hushlogin` 类目标因
+//               mtime 差异每轮重复重建导致的层数增长；重建无动作时不再虚报
+//               repaired（RemountResult::already_valid））
 
 #define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@

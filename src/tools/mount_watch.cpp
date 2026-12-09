@@ -536,6 +536,37 @@ int main(int argc, char *argv[]) {
   } stats;
   const auto cycle_start = std::chrono::steady_clock::now();
 
+  // /tmp 的 named-user ACL 快照。`setfacl -m` 会重写 /tmp 的整份 ACL（当前
+  // 约 600 条 user 条目），每轮对每个用户重复写是纯冗余，且每次都要
+  // fork+exec。这里每轮读一次权威 ACL，只对缺失或非 r-x 的用户执行；
+  // getfacl 读不到时不假设状态，退回逐用户设置（原行为）。
+  std::unordered_set<std::string> tmp_acl_ready;
+  bool tmp_acl_known = false;
+  if (!g_dry_run) {
+    auto acl = utils::exec_safe("getfacl", {"getfacl", "-p", "/tmp"}, 5);
+    if (acl.exit_code == 0) {
+      tmp_acl_known = true;
+      const std::string user_prefix = "user:";
+      std::istringstream lines(acl.stdout_output);
+      std::string line;
+      while (std::getline(lines, line)) {
+        if (line.rfind(user_prefix, 0) != 0)
+          continue;
+        const auto sep = line.find(':', user_prefix.size());
+        if (sep == std::string::npos)
+          continue;
+        std::string perms = line.substr(sep + 1);
+        const auto tab = perms.find('\t'); // 去掉 "#effective:" 注释
+        if (tab != std::string::npos)
+          perms.resize(tab);
+        if (perms != "r-x")
+          continue;
+        tmp_acl_ready.insert(
+            line.substr(user_prefix.size(), sep - user_prefix.size()));
+      }
+    }
+  }
+
   for (const auto &[username, home_dir] : ai_users) {
     // 时间预算在循环顶部判定：所有 continue 路径都已计入 shard_processed，
     // 游标推进量与真实处理量严格一致（不跳用户，也不重复卡死）。
@@ -620,10 +651,15 @@ int main(int argc, char *argv[]) {
       // The ACL is set as: u:{ai_user}:r-x (read + execute, no write)
       // This replaces the default rwx for the user with read-only.
       // setfacl -m modifies the ACL; -x removes entries.
-      {
+      // 只有 ACL 快照缺失该用户（或快照不可读）时才写：一次 -m 会重写
+      // /tmp 整份 ACL，已合规的用户重复写无意义。
+      const bool acl_ready =
+          tmp_acl_known && tmp_acl_ready.find(username) != tmp_acl_ready.end();
+      if (!acl_ready) {
         auto acl_result = utils::exec_safe(
             "setfacl", {"setfacl", "-m", "u:" + username + ":r-x", "/tmp"}, 5);
         if (acl_result.exit_code == 0) {
+          tmp_acl_ready.insert(username);
           logger->info("  user {}: /tmp/ ACL set to r-x (write blocked)",
                        username);
         } else {
@@ -743,12 +779,24 @@ int main(int argc, char *argv[]) {
           // systemctl kill uses DBus KillUnit() which requires polkit
           // authentication; it fails in non-interactive contexts even for
           // root. pkill sends signal via kill() syscall directly.
-          auto pkill_result = utils::exec_safe(
-              "pkill", {"pkill", "-9", "-u", uid_str, "-f", "systemd --user"},
-              5);
-          if (pkill_result.exit_code == 0) {
-            logger->info("  user {}: killed systemd --user (UID {})", username,
-                         uid_str);
+          //
+          // 只有用户管理器私有 socket 存在时才可能有进程可杀：
+          // /run/user/<uid>/systemd/private 由 user manager 创建，AI 用户的
+          // 管理器被 dropin 禁用后不会创建（2026-12-09 实测 AI 样本均无该
+          // 目录）。无条件 pkill 每次都要扫全部 /proc（实测 0.25-0.32 s，
+          // 60 用户/轮约 17 s）。socket 状态不可判定时按原行为执行。
+          const fs::path um_socket =
+              fs::path("/run/user") / uid_str / "systemd" / "private";
+          std::error_code um_ec;
+          const bool um_present = fs::exists(um_socket, um_ec);
+          if (um_ec || um_present) {
+            auto pkill_result = utils::exec_safe(
+                "pkill", {"pkill", "-9", "-u", uid_str, "-f", "systemd --user"},
+                5);
+            if (pkill_result.exit_code == 0) {
+              logger->info("  user {}: killed systemd --user (UID {})",
+                           username, uid_str);
+            }
           }
 
           // Ensure linger is disabled, but only when logind actually records a

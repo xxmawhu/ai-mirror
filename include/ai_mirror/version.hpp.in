@@ -15,7 +15,9 @@
 //               修复 persist_state 自递归导致 --dry-run 外巡检占满单核空转；
 //               卸载统一走 core::lazy_umount（umount2 MNT_DETACH），修复
 //               util-linux 对 BeeGFS 文件级 bind 恒报 not mounted 造成的
-//               层叠收敛失效、重挂叠层与 stale 清理空转)
+//               层叠收敛失效、重挂叠层与 stale 清理空转；
+//               巡检单轮去掉每用户无条件 pkill 与重复 setfacl（实测单轮
+//               35s→预期 12s 内）)
 
 #define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@

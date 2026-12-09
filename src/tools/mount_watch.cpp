@@ -48,6 +48,7 @@
 #include <iostream>
 #include <pwd.h>
 #include <sstream>
+#include <string_view>
 #include <string>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -111,6 +112,45 @@ static int detach_all_layers(const std::string &target, int max_layers) {
   return core::mount_layer_count(target);
 }
 
+/// 判断两个文件的大小与 mtime 是否一致（bind
+/// 源被替换时用于判定内容是否仍有效）。
+static bool same_file_meta(const fs::path &a, const fs::path &b) {
+  struct stat sa, sb;
+  if (::stat(a.c_str(), &sa) != 0 || ::stat(b.c_str(), &sb) != 0)
+    return false;
+  return sa.st_size == sb.st_size && sa.st_mtime == sb.st_mtime;
+}
+
+/// 统计 target 上的挂载层数与其中 root 标记为 `//deleted` 的陈旧层数。
+/// 文件级 bind 的源 inode 被替换后，内核把旧层 root 记为 `<path>//deleted`；
+/// 该层仍留在 mountinfo，但路径解析已不指向它，umount2 只返回 EINVAL/ENOENT，
+/// 按路径无法剥离（只能靠重启或 namespace 回收）。
+/// @param target 挂载点路径
+/// @param deleted 输出陈旧层数（非空时写入）
+/// @return 该路径的挂载总层数
+static int count_layers(const std::string &target, int *deleted) {
+  if (deleted != nullptr)
+    *deleted = 0;
+  std::ifstream mi("/proc/self/mountinfo");
+  if (!mi)
+    return 0;
+  std::stringstream buf;
+  buf << mi.rdbuf();
+  constexpr std::string_view kDeletedMark = "//deleted";
+  int total = 0;
+  for (const auto &e : core::parse_mountinfo(buf.str())) {
+    if (e.target != target)
+      continue;
+    ++total;
+    if (deleted != nullptr && e.root.size() >= kDeletedMark.size() &&
+        e.root.compare(e.root.size() - kDeletedMark.size(), kDeletedMark.size(),
+                       kDeletedMark) == 0) {
+      ++(*deleted);
+    }
+  }
+  return total;
+}
+
 /// Bind `source` onto `target` and restore the configured mode.
 /// The caller is responsible for removing the old layer first — layering a
 /// bind on top of an existing one is what produced 58 redundant layers on
@@ -171,9 +211,29 @@ static bool safe_remount(const fs::path &source, const fs::path &target,
                          bool read_only) {
   // 先确认旧层已全部剥离再 bind：只要残留一层，新 bind 就是叠层（P0-4 的
   // 根因），残留时按 fail-closed 报告失败而不是继续放大挂载数。
+  //
+  // 例外：残留层是 `//deleted` 陈旧层时不可剥离（路径已不指向该挂载），
+  // 剥离只会把上层有效 bind 拆掉、把 target 退回底层空文件（2026-12-09
+  // 实测：`.gitconfig`/`.profile` 变成 0 字节）。这种情况直接在陈旧层之上
+  // 重建一层，内容立即恢复；陈旧层占用一个 mount unit，重启后自然消失。
   const std::string tgt = target.string();
-  const int layers = core::mount_layer_count(tgt);
-  if (detach_all_layers(tgt, layers) != 0) {
+  int dead = 0;
+  const int total = count_layers(tgt, &dead);
+  if (dead > 0) {
+    // 陈旧层之上若已有有效层且内容与源一致，重建只会多叠一层（每轮 +1 层，
+    // 永不收敛）。size+mtime 与源一致即内容有效，直接跳过。
+    if (same_file_meta(source, target)) {
+      utils::get_logger()->debug("  keep existing valid layer over //deleted "
+                                 "(total={}, deleted={}): {}",
+                                 total, dead, tgt);
+      return true;
+    }
+    utils::get_logger()->info("  rebinding over unremovable //deleted layer "
+                              "(total={}, deleted={}): {}",
+                              total, dead, tgt);
+    return do_bind_mount(source, target, read_only);
+  }
+  if (detach_all_layers(tgt, total) != 0) {
     utils::get_logger()->error("  remount skipped, old layers not detached: {}",
                                tgt);
     return false;
@@ -1018,6 +1078,16 @@ int main(int argc, char *argv[]) {
         continue;
       }
       const bool ro = mountinfo_readonly[tgt];
+      int dead = 0;
+      const int total = count_layers(tgt, &dead);
+      if (dead > 0) {
+        // 陈旧层按路径不可剥离：detach 只会拆掉上层有效 bind，把 target 退回
+        // 底层空文件。保留现状，由 Layer 0 在陈旧层之上重建有效挂载。
+        logger->debug("  skip collapse: {} of {} layer(s) are unremovable "
+                      "//deleted at {}",
+                      dead, total, tgt);
+        continue;
+      }
       logger->warn("  duplicate mount layers={} at {} -> collapsing to one",
                    layers, tgt);
       const int remaining = detach_all_layers(tgt, layers);
@@ -1068,11 +1138,21 @@ int main(int argc, char *argv[]) {
       // source when it exists; otherwise unmount the unreachable mount.
       if (deleted_source_targets.count(mi.target)) {
         if (!repair("stale source (unlinked inode)")) {
-          if (do_umount(target)) {
+          const bool detached = do_umount(target);
+          int dead_after = 0;
+          const int left = count_layers(mi.target, &dead_after);
+          if (detached && left == 0) {
             logger->info("  unmounted unrecoverable stale mount: {}",
                          mi.target);
             stats.unrecoverable++;
             persist_state(username, home_dir, prefix);
+          } else if (left > 0) {
+            // [log-review] warn:降级自error——陈旧层只能靠重启回收，不阻断
+            // 整轮巡检；如实记录，不谎报已卸载（umount2 对不可达层返回
+            // EINVAL，会被 lazy_umount 当作已卸载）。
+            logger->warn("  stale mount not removable (layers={}, deleted={}): "
+                         "{}",
+                         left, dead_after, mi.target);
           }
         }
         continue;

@@ -21,7 +21,9 @@
 //               /var/lib/ai-mirror/mount-watch-enforce.tsv 台账（指纹=主用户
 //               +UID+期望组，不变即跳过，失败不记台账下轮重试）；/tmp ACL
 //               按每轮 getfacl 快照补写（tmpfs 重启清空），linger 与 drop-in
-//               每轮 stat 校验）
+//               每轮 stat 校验）；`//deleted` 陈旧层不可按路径剥离时改为其上
+//               重建，不再拆掉有效挂载（修复 dotfile 变 0 字节）；陈旧层之上
+//               已有内容一致的有效层则跳过重建，避免每轮叠层）
 
 #define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@

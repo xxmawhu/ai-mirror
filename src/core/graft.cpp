@@ -1,5 +1,6 @@
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
+#include "ai_mirror/core/mountinfo.hpp"
 #include "ai_mirror/core/vfs_util.hpp"
 #include "ai_mirror/security/path_validator.hpp"
 #include "ai_mirror/utils/logger.hpp"
@@ -572,12 +573,12 @@ int Graft::cleanup_duplicate_mounts(const std::string &username) {
       utils::get_logger()->info(
           "Removing duplicate mount layer {}/{} for {}: {}", j + 1, layers,
           username, target);
-      auto result = utils::exec_safe({"umount", "-l", target});
-      if (result.exit_code == 0) {
+      std::string umount_err;
+      if (lazy_umount(target, &umount_err)) {
         cleaned++;
       } else {
-        utils::get_logger()->warn("Failed to umount duplicate {}: {}", target,
-                                  result.stderr_output);
+        utils::get_logger()->error("Failed to umount duplicate {}: {}", target,
+                                   umount_err);
         break;
       }
     }

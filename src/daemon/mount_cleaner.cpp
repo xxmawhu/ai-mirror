@@ -149,13 +149,12 @@ int MountCleaner::force_cleanup(const std::vector<fs::path> &mounts) {
       continue;
     }
 
-    auto result = utils::exec_safe({"umount", "-l", ms});
-    if (result.exit_code == 0) {
+    std::string umount_err;
+    if (core::lazy_umount(ms, &umount_err)) {
       cleaned++;
       utils::get_logger()->debug("Lazy unmounted: {}", ms);
     } else {
-      utils::get_logger()->error("Failed to unmount {}: {}", ms,
-                                 result.stderr_output);
+      utils::get_logger()->error("Failed to unmount {}: {}", ms, umount_err);
     }
   }
   return cleaned;

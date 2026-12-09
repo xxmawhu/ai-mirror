@@ -49,8 +49,10 @@
 #include <pwd.h>
 #include <sstream>
 #include <string>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <system_error>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -81,7 +83,7 @@ static bool persist_state(const std::string &username, const fs::path &home_dir,
   return core::UserManager::update_state_mounts(username, home_dir, prefix);
 }
 
-/// Lazy detach one mount layer.  Returns true when the mount is gone
+/// Lazy detach one mount layer.  Returns true when the layer is gone
 /// afterwards (including the already-gone case).
 static bool do_umount(const fs::path &target) {
   auto logger = utils::get_logger();
@@ -89,14 +91,24 @@ static bool do_umount(const fs::path &target) {
     logger->info("[dry-run] umount -l {}", target.string());
     return true;
   }
-  auto umount = utils::exec_safe({"umount", "-l", target.string()});
-  if (umount.exit_code != 0) {
-    // [防御] umount -l 失败可能是 mount 已不存在，不影响后续 bind
-    logger->warn("  lazy umount failed (mount may already be gone): {}",
-                 umount.stderr_output);
-    return false;
+  std::string err;
+  if (core::lazy_umount(target.string(), &err))
+    return true;
+  logger->error("  lazy umount failed: {} ({})", target.string(), err);
+  return false;
+}
+
+/// 拆掉 target 上全部挂载层，返回剩余层数（0 = 已清空）。
+/// 终止性：每轮成功即剥离一层，max_layers 为进入时观测层数，故最多
+/// max_layers 轮；剥离结果由 core::mount_layer_count 复核，残留即失败。
+static int detach_all_layers(const std::string &target, int max_layers) {
+  for (int i = 0; i < max_layers; ++i) {
+    if (!do_umount(target))
+      break;
   }
-  return true;
+  if (g_dry_run)
+    return 0; // 干跑不触碰内核，也不校验层数
+  return core::mount_layer_count(target);
 }
 
 /// Bind `source` onto `target` and restore the configured mode.
@@ -157,7 +169,15 @@ static bool do_bind_mount(const fs::path &source, const fs::path &target,
 ///   lazy-umount semantics, no data-loss risk)
 static bool safe_remount(const fs::path &source, const fs::path &target,
                          bool read_only) {
-  do_umount(target);
+  // 先确认旧层已全部剥离再 bind：只要残留一层，新 bind 就是叠层（P0-4 的
+  // 根因），残留时按 fail-closed 报告失败而不是继续放大挂载数。
+  const std::string tgt = target.string();
+  const int layers = core::mount_layer_count(tgt);
+  if (detach_all_layers(tgt, layers) != 0) {
+    utils::get_logger()->error("  remount skipped, old layers not detached: {}",
+                               tgt);
+    return false;
+  }
   return do_bind_mount(source, target, read_only);
 }
 
@@ -885,14 +905,8 @@ int main(int argc, char *argv[]) {
       const bool ro = mountinfo_readonly[tgt];
       logger->warn("  duplicate mount layers={} at {} -> collapsing to one",
                    layers, tgt);
-      bool cleared = true;
-      for (int i = 0; i < layers; ++i) {
-        if (!do_umount(tgt)) {
-          cleared = false;
-          break;
-        }
-      }
-      if (cleared && do_bind_mount(src, tgt, ro)) {
+      const int remaining = detach_all_layers(tgt, layers);
+      if (remaining == 0 && do_bind_mount(src, tgt, ro)) {
         logger->info("  collapsed duplicate layers: {} ({} -> 1)", tgt, layers);
         stats.dup_collapsed++;
         persist_state(username, home_dir, prefix);
@@ -1144,9 +1158,9 @@ int main(int argc, char *argv[]) {
         logger->warn("  mount not in config (home-root mirror), removing: {} "
                      "(src: {})",
                      tgt, src.string());
-        for (int i = 0; i < layers; ++i) {
-          if (!do_umount(tgt))
-            break;
+        if (detach_all_layers(tgt, layers) != 0) {
+          logger->error("  prune skipped, layers not detached: {}", tgt);
+          continue;
         }
         stats.pruned++;
         persist_state(username, home_dir, prefix);

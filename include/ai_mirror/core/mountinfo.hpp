@@ -1,7 +1,11 @@
 #pragma once
 
+#include <cerrno>
+#include <fstream>
 #include <sstream>
 #include <string>
+#include <sys/mount.h>
+#include <system_error>
 #include <vector>
 
 namespace ai_mirror::core {
@@ -86,6 +90,42 @@ inline std::vector<MountinfoEntry> parse_mountinfo(const std::string &text) {
     entries.push_back(std::move(e));
   }
   return entries;
+}
+
+/// 按路径剥离最上面一层挂载。
+/// 用 umount2(2) 而非 `umount -l`：util-linux 先按路径匹配自身挂载表，对
+/// BeeGFS 文件级 bind 恒报 "not mounted"（2026-12-09 实测 462/462 失败）。
+/// @param target 挂载点路径
+/// @param error 失败原因（成功或已非挂载点时不清空）
+/// @return 该路径已不是挂载点返回 true；权限不足等其他错误返回 false
+inline bool lazy_umount(const std::string &target,
+                        std::string *error = nullptr) {
+  if (::umount2(target.c_str(), MNT_DETACH) == 0)
+    return true;
+  const int err = errno;
+  // EINVAL/ENOENT：该路径已不是挂载点（已剥离或本无挂载）
+  if (err == EINVAL || err == ENOENT)
+    return true;
+  if (error != nullptr)
+    *error = std::error_code(err, std::generic_category()).message();
+  return false;
+}
+
+/// 统计同一路径上的挂载层数。
+/// @param target 挂载点路径
+/// @return 层数，0 表示该路径无挂载
+inline int mount_layer_count(const std::string &target) {
+  std::ifstream mi("/proc/self/mountinfo");
+  if (!mi)
+    return 0;
+  std::stringstream buf;
+  buf << mi.rdbuf();
+  int n = 0;
+  for (const auto &e : parse_mountinfo(buf.str())) {
+    if (e.target == target)
+      ++n;
+  }
+  return n;
 }
 
 /// 重建 bind 挂载项的绝对源路径。

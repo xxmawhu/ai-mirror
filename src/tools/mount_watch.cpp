@@ -396,14 +396,15 @@ int main(int argc, char *argv[]) {
     fs::path system_cfg("/etc/ai-mirror/config.toml");
     std::error_code ec;
     if (fs::exists(system_cfg, ec)) {
-      try {
-        config = core::ConfigParser::load(system_cfg);
-        prefix = config.user.prefix.empty() ? "i" : config.user.prefix;
+      // ConfigParser::load 内部已捕获 TOML 异常并写入 load_error，调用方
+      // 无需 try/catch；按 loaded 判定即可。
+      config = core::ConfigParser::load(system_cfg);
+      prefix = config.user.prefix.empty() ? "i" : config.user.prefix;
+      if (config.loaded) {
         logger->info("Loaded system config from {}", system_cfg.string());
-      } catch (const std::exception &e) {
-        // [log-review] 降级为 warning: config load 失败但使用默认值继续运行
-        logger->warn("Failed to load config from {}, using defaults: {}",
-                     system_cfg.string(), e.what());
+      } else {
+        logger->warn("Failed to parse system config {}, using defaults: {}",
+                     system_cfg.string(), config.load_error);
       }
     } else {
       config = core::ConfigParser::load_default();
@@ -649,13 +650,13 @@ int main(int argc, char *argv[]) {
     }
 
     // dry-run 只做检测：组/TMP ACL/systemd --user/linger 都是副作用操作。
-    // 昂贵的一次性权限状态（组核对 / setfacl / pkill）落台账
+    // 昂贵的一次性权限状态（组核对 / pkill）落台账
     // /var/lib/ai-mirror/mount-watch-enforce.tsv：指纹（主用户 + UID + 期望
     // 组列表）不变即跳过（2026-12-09 用户原则：定时任务职责是把自身 CPU
     // 占用降到最低，不需要每次都 pkill、每次都配置权限）。
-    // 廉价且可被自助改回的状态每轮仍校验：drop-in 文件（1 次 stat + 小文件
-    // 读）与 linger 标记（1 次 stat）。二者被改回会直接复活 systemd --user
-    // 与 session scope，代价远高于这两次 stat。
+    // 可被自助改回或随重启丢失的状态每轮仍校验：/tmp ACL（1 次 getfacl
+    // 快照）、drop-in 文件（1 次 stat + 小文件读）、linger 标记（1 次 stat）。
+    // 被改回会直接复活 systemd --user 与 session scope。
     if (!g_dry_run) {
       uid_t enforce_uid = 0;
       if (user_info)
@@ -693,32 +694,32 @@ int main(int argc, char *argv[]) {
         }
       }
 
-      // ── /tmp/ ACL lockdown（每轮按快照补，不进台账） ───────────────────────────────────────────────
-        // AI users must NOT have write permission on /tmp/ to prevent them from
-        // using it as a working directory and filling up the tmpfs/disk.
-        // This also enforces the project's "禁止 /tmp/ 目录操作" hard rule
-        // (root.md Section 11).
-        //
-        // The ACL is set as: u:{ai_user}:r-x (read + execute, no write)
-        // This replaces the default rwx for the user with read-only.
-        // setfacl -m modifies the ACL; -x removes entries.
-        // /tmp 是 tmpfs，重启后 ACL 消失；快照里缺失即补写。
-        {
-          auto acl_result = utils::exec_safe(
-              "setfacl", {"setfacl", "-m", "u:" + username + ":r-x", "/tmp"},
-              5);
-          if (acl_result.exit_code == 0) {
-            logger->info("  user {}: /tmp/ ACL set to r-x (write blocked)",
-                         username);
-          } else {
-            enforce_ok = false;
-            logger->warn("  user {}: /tmp/ ACL set failed: {}", username,
-                         acl_result.stderr_output);
-          }
+      // ── /tmp/ ACL lockdown（每轮按快照补，不进台账）
+      // AI users must NOT have
+      // write permission on /tmp/ to prevent them from using it as a working
+      // directory and filling up the tmpfs/disk. This also enforces the
+      // project's "禁止 /tmp/ 目录操作" hard rule (root.md Section 11).
+      //
+      // The ACL is set as: u:{ai_user}:r-x (read + execute, no write)
+      // This replaces the default rwx for the user with read-only.
+      // setfacl -m modifies the ACL; -x removes entries.
+      // /tmp 是 tmpfs，重启后 ACL 消失；快照里缺失即补写。
+      const bool acl_ready =
+          tmp_acl_known && tmp_acl_ready.find(username) != tmp_acl_ready.end();
+      if (!acl_ready) {
+        auto acl_result = utils::exec_safe(
+            "setfacl", {"setfacl", "-m", "u:" + username + ":r-x", "/tmp"}, 5);
+        if (acl_result.exit_code == 0) {
+          tmp_acl_ready.insert(username);
+          logger->info("  user {}: /tmp/ ACL set to r-x (write blocked)",
+                       username);
+        } else {
+          logger->warn("  user {}: /tmp/ ACL set failed: {}", username,
+                       acl_result.stderr_output);
         }
       }
 
-      // ── systemd --user lockdown（每轮校验，代价 1 次 stat + 小文件读） ──
+      // ── systemd --user lockdown（每轮校验：1 次 stat + 小文件读）
       // Maintain the systemd --user restriction for AI users. This is the
       // watchdog counterpart of the same logic in do_configure()
       // (commands.cpp).

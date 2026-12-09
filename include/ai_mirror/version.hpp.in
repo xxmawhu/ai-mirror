@@ -17,9 +17,11 @@
 //               util-linux 对 BeeGFS 文件级 bind 恒报 not mounted 造成的
 //               层叠收敛失效、重挂叠层与 stale 清理空转；
 //               巡检单轮去掉每用户无条件 pkill 与重复 setfacl（实测单轮
-//               35s→预期 12s 内）；一次性权限状态（组/tmp ACL/systemd 锁定/
-//               linger）落 /var/lib/ai-mirror/mount-watch-enforce.tsv 台账，
-//               指纹（主用户+UID+期望组）不变即整段跳过，失败不记台账下轮重试）
+//               35s→预期 12s 内）；组核对与 systemd --user 进程清理落
+//               /var/lib/ai-mirror/mount-watch-enforce.tsv 台账（指纹=主用户
+//               +UID+期望组，不变即跳过，失败不记台账下轮重试）；/tmp ACL
+//               按每轮 getfacl 快照补写（tmpfs 重启清空），linger 与 drop-in
+//               每轮 stat 校验）
 
 #define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@

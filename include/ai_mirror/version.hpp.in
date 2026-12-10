@@ -27,6 +27,15 @@
 //               空文件（0 字节）按内容等价处理，修复 `.hushlogin` 类目标因
 //               mtime 差异每轮重复重建导致的层数增长；重建无动作时不再虚报
 //               repaired（RemountResult::already_valid））
+//
+// Last updated: 2026-12-10 (mount-watch 单轮开销优化：/proc/self/mountinfo
+//               改整轮单次快照（60 用户重读 68 MB → 1 次，mount/umount 后
+//               失效重取）；bind 源 stat 与配置 raw path canonical 整轮缓存
+//               （源 dotfile 由 120 次/轮降到 1 次，去掉每轮 3360 次失败
+//               readlink）；getfacl 补入 exec_safe 白名单（此前不在名单导致
+//               /tmp ACL 快照恒空、每用户每轮 setfacl 重写 605 条 ACL）；
+//               分片 60→30 用户/轮。实测单轮 5.0 s → 0.3 s，全量 601 用户
+//               71.4 s → 5.0 s)
 
 #define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@

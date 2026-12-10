@@ -42,10 +42,12 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <pwd.h>
 #include <sstream>
 #include <string_view>
@@ -57,6 +59,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -71,6 +74,102 @@ using namespace std::chrono_literals;
 /// 只读演练模式：只报告将要执行的动作，不触碰内核挂载表。
 /// 非 root 也可运行（系统巡检本身需要 root，dry-run 用于验收与回归）。
 static bool g_dry_run = false;
+
+/// 单轮 /proc/self/mountinfo 快照。
+///
+/// 内核把整张挂载表渲染成 ~1.1 MB 文本（5855 条），实测 slurp 28–31 ms、
+/// parse 11.5 ms；旧实现每个用户各读一次（60 用户/轮 = 68 MB 文本、
+/// 2.4 s），是单轮最大开销。整轮共享一次快照。
+///
+/// 一致性：任何 mount/umount 动作后调用 invalidate()，下一次取用重新读取。
+/// 这样修复后的层数校验看到的是内核最新状态，不会用旧快照误判。
+class MountinfoSnapshot {
+public:
+  const std::vector<core::MountinfoEntry> &get() {
+    if (loaded_)
+      return entries_;
+    entries_.clear();
+    std::ifstream mi("/proc/self/mountinfo");
+    if (mi) {
+      std::stringstream buf;
+      buf << mi.rdbuf();
+      entries_ = core::parse_mountinfo(buf.str());
+    }
+    loaded_ = true;
+    return entries_;
+  }
+
+  /// 内核挂载表已被修改：下一次 get() 重新读取。
+  void invalidate() { loaded_ = false; }
+
+  /// 新一轮巡检开始：丢弃上一轮快照。
+  void reset() {
+    entries_.clear();
+    loaded_ = false;
+  }
+
+private:
+  std::vector<core::MountinfoEntry> entries_;
+  bool loaded_{false};
+};
+
+static MountinfoSnapshot g_mountinfo;
+
+/// 单轮 bind 源元数据缓存。
+///
+/// 同一份源被所有 AI 用户共享：`/usr/maxx/.bashrc` 等 7 个 dotfile 每轮
+/// 各被 stat 120 次（60 用户 × 源侧 + 内容比对侧），BeeGFS 单次 stat 实测
+/// 0.3–0.8 ms。源侧 stat 整轮缓存即可（源文件在同一轮 5 s 内变化的概率
+/// 可忽略，下一轮重新取证）。
+class SourceStatCache {
+public:
+  /// @return 源 stat 结果；不存在返回 nullptr（仅缓存 stat 失败事实）
+  const struct stat *get(const std::string &path) {
+    auto it = cache_.find(path);
+    if (it != cache_.end())
+      return it->second.first ? &it->second.second : nullptr;
+    struct stat st = {};
+    const bool ok = ::stat(path.c_str(), &st) == 0;
+    const auto ins = cache_.emplace(path, std::make_pair(ok, st));
+    return ins.first->second.first ? &ins.first->second.second : nullptr;
+  }
+
+  bool exists(const std::string &path) { return get(path) != nullptr; }
+
+  void reset() { cache_.clear(); }
+
+private:
+  std::unordered_map<std::string, std::pair<bool, struct stat>> cache_;
+};
+
+static SourceStatCache g_source_stat;
+
+/// 单轮 canonical 缓存（键 = 主用户 home + raw 配置项）。
+///
+/// 配置里的 raw path 只取决于主用户 home，与 AI 用户无关；旧实现为每个
+/// 用户重复 weakly_canonical（每轮 3360 次 readlink，全部失败），纯浪费。
+class CanonCache {
+public:
+  /// @param key 缓存键（主用户 home + raw 字符串）
+  /// @param path 待规范化路径
+  /// @return canonical 字符串（失败为空串）
+  const std::string &get(const std::string &key, const fs::path &path) {
+    auto it = cache_.find(key);
+    if (it != cache_.end())
+      return it->second;
+    std::error_code ec;
+    const fs::path canon = fs::weakly_canonical(path, ec);
+    auto ins = cache_.emplace(key, ec ? std::string{} : canon.string());
+    return ins.first->second;
+  }
+
+  void reset() { cache_.clear(); }
+
+private:
+  std::unordered_map<std::string, std::string> cache_;
+};
+
+static CanonCache g_canon_cache;
 
 /// Refresh .am_status after a repair.  No-op in dry-run mode (writing state
 /// is a side effect; dry-run must leave the system untouched).
@@ -93,8 +192,10 @@ static bool do_umount(const fs::path &target) {
     return true;
   }
   std::string err;
-  if (core::lazy_umount(target.string(), &err))
+  if (core::lazy_umount(target.string(), &err)) {
+    g_mountinfo.invalidate();
     return true;
+  }
   logger->error("  lazy umount failed: {} ({})", target.string(), err);
   return false;
 }
@@ -119,12 +220,14 @@ static int detach_all_layers(const std::string &target, int max_layers) {
 /// 空文件每轮都被判「不一致」，在不可剥离的残留层上反复重建，层数无界增长
 /// （2026-12-09 实测 `dev/pylib/crpyto_module/.hushlogin` 叠到 3 层）。
 static bool same_file_meta(const fs::path &a, const fs::path &b) {
-  struct stat sa, sb;
-  if (::stat(a.c_str(), &sa) != 0 || ::stat(b.c_str(), &sb) != 0)
+  // a 恒为 bind 源（所有用户共享，整轮缓存）；b 为目标，逐个 stat。
+  const struct stat *sa = g_source_stat.get(a.string());
+  struct stat sb;
+  if (sa == nullptr || ::stat(b.c_str(), &sb) != 0)
     return false;
-  if (sa.st_size != sb.st_size)
+  if (sa->st_size != sb.st_size)
     return false;
-  return sa.st_size == 0 || sa.st_mtime == sb.st_mtime;
+  return sa->st_size == 0 || sa->st_mtime == sb.st_mtime;
 }
 
 /// 统计 target 上的挂载层数与其中 root 标记为 `//deleted` 的陈旧层数。
@@ -137,14 +240,9 @@ static bool same_file_meta(const fs::path &a, const fs::path &b) {
 static int count_layers(const std::string &target, int *deleted) {
   if (deleted != nullptr)
     *deleted = 0;
-  std::ifstream mi("/proc/self/mountinfo");
-  if (!mi)
-    return 0;
-  std::stringstream buf;
-  buf << mi.rdbuf();
   constexpr std::string_view kDeletedMark = "//deleted";
   int total = 0;
-  for (const auto &e : core::parse_mountinfo(buf.str())) {
+  for (const auto &e : g_mountinfo.get()) {
     if (e.target != target)
       continue;
     ++total;
@@ -184,6 +282,9 @@ static bool do_bind_mount(const fs::path &source, const fs::path &target,
                   target.string(), bind.stderr_output);
     return false;
   }
+
+  // mount --bind 已改变内核挂载表：快照失效，下一次校验重新读取。
+  g_mountinfo.invalidate();
 
   // mount --bind defaults to rw; restore the configured mode so a repaired
   // read-only mount never silently becomes writable.
@@ -280,11 +381,13 @@ configured_targets(const core::Config &cfg, const std::string &main_user,
     } else if (raw.rfind("~/", 0) == 0) {
       expanded = fs::path(main_home) / raw.substr(2);
     }
-    std::error_code ec;
-    fs::path src = fs::weakly_canonical(expanded, ec);
-    if (ec)
+    // canonical 结果只取决于主用户 home 与 raw 字符串，与 AI 用户无关：
+    // 整轮缓存，避免每用户重复 weakly_canonical（每轮 3360 次失败 readlink）。
+    const std::string &canon =
+        g_canon_cache.get(main_key + "\n" + raw, expanded);
+    if (canon.empty())
       return;
-    std::string key = strip_slash(src.string());
+    std::string key = strip_slash(canon);
 
     // Source under the main user's home mirrors onto the ai-user home;
     // anything else is exposed at its own absolute path.
@@ -331,12 +434,9 @@ static bool has_status_file(const fs::path &home_dir) {
 static std::vector<core::MountEntry>
 read_mountinfo_for_user(const fs::path &home_dir) {
   std::vector<core::MountEntry> entries;
-  std::ifstream mi("/proc/self/mountinfo");
-  if (!mi)
+  const auto &all = g_mountinfo.get();
+  if (all.empty())
     return entries;
-  std::stringstream buf;
-  buf << mi.rdbuf();
-  const auto all = core::parse_mountinfo(buf.str());
 
   const std::string home = home_dir.string();
   for (const auto &e : all) {
@@ -379,15 +479,14 @@ static core::MountInfo mount_entry_to_info(const core::MountEntry &me) {
   // device backing.  Uses fstype when available, falls back to source
   // heuristic for backward compat.
   if (!ai_mirror::core::is_virtual_source(mi.source, mi.fstype)) {
-    struct stat st;
-    if (::stat(me.source.c_str(), &st) == 0) {
-      mi.source_stat.ino = st.st_ino;
-      mi.source_stat.dev = st.st_dev;
-      mi.source_stat.mode = st.st_mode;
-      mi.source_stat.uid = st.st_uid;
-      mi.source_stat.gid = st.st_gid;
-      mi.source_stat.size = st.st_size;
-      mi.source_stat.mtime = st.st_mtime;
+    if (const struct stat *st = g_source_stat.get(me.source.string())) {
+      mi.source_stat.ino = st->st_ino;
+      mi.source_stat.dev = st->st_dev;
+      mi.source_stat.mode = st->st_mode;
+      mi.source_stat.uid = st->st_uid;
+      mi.source_stat.gid = st->st_gid;
+      mi.source_stat.size = st->st_size;
+      mi.source_stat.mtime = st->st_mtime;
     }
   }
   return mi;
@@ -404,8 +503,7 @@ static bool is_mount_alive(const fs::path &target) {
 
 /// Check if a mount source still exists via stat(2).
 static bool source_exists(const fs::path &source) {
-  struct stat st;
-  return ::stat(source.c_str(), &st) == 0;
+  return g_source_stat.exists(source.string());
 }
 
 /// 一次性权限状态台账的指纹：主用户 + UID + 期望组列表。
@@ -558,7 +656,10 @@ int main(int argc, char *argv[]) {
   // --all 关闭分片（手动全量巡检用）。
   // ---------------------------------------------------------------------
   {
-    constexpr std::size_t kDefaultShard = 60;
+    // 2026-12-10：分片 60 → 30。单轮耗时与用户数线性相关（mountinfo 快照
+    // 与源 stat 缓存已把固定开销摊平），30 用户/轮把自身 CPU 再减半；
+    // 全量周期 601 用户 ≈ 20 轮 × 5 min ≈ 100 min，仍满足巡检时效。
+    constexpr std::size_t kDefaultShard = 30;
     shard_cursor_path = fs::path("/var/lib/ai-mirror/mount-watch.cursor");
     const bool sweep_all =
         std::find_if(argv + 1, argv + argc, [](const char *a) {
@@ -616,10 +717,21 @@ int main(int argc, char *argv[]) {
   } stats;
   const auto cycle_start = std::chrono::steady_clock::now();
 
+  // 单轮快照/缓存：mountinfo（整表 ~1.1 MB，逐用户重读是最大开销）、
+  // bind 源元数据（同一源被所有用户共享）、配置 raw path 的 canonical 结果。
+  // 每轮开始清空；mount/umount 动作会单独让 mountinfo 失效。
+  g_mountinfo.reset();
+  g_source_stat.reset();
+  g_canon_cache.reset();
+
   // /tmp 是 tmpfs（重启即清空 ACL），且 AI 用户可能自助改回，故 ACL 不能
-  // 落台账永久跳过。这里每轮读一次权威 ACL（1 次 getfacl，实测 0.05 s），
-  // 只对缺失或非 r-x 的用户执行 setfacl；读不到时不假设状态，退回逐用户
-  // 设置（原行为）。
+  // 落台账永久跳过。这里每轮读一次权威 ACL（1 次 getfacl，605 条条目，
+  // 实测 ~0.1 s），只对缺失或非 r-x 的用户执行 setfacl；读不到时不假设
+  // 状态，退回逐用户设置（原行为）。
+  //
+  // 2026-12-10 修复：getfacl 曾不在 exec_safe 白名单，快照恒为空、每个用户
+  // 每轮都 setfacl 并把整张 605 条 ACL 重写一遍；现已在白名单注册，快照
+  // 不可用时输出 warn（含原因）而不是静默退化。
   std::unordered_set<std::string> tmp_acl_ready;
   bool tmp_acl_known = false;
   if (!g_dry_run) {
@@ -641,9 +753,33 @@ int main(int argc, char *argv[]) {
           perms.resize(tab);
         if (perms != "r-x")
           continue;
-        tmp_acl_ready.insert(
-            line.substr(user_prefix.size(), sep - user_prefix.size()));
+        std::string name =
+            line.substr(user_prefix.size(), sep - user_prefix.size());
+        // getfacl 对 passwd 解析不到的 UID 打印数字条目；按 UID 反查用户名，
+        // 否则该条目永远匹配不上用户，setfacl 每轮重写整张 ACL。
+        // （实测 /tmp ACL：599 条名字条目 + 5 条数字条目。）
+        const bool numeric =
+            !name.empty() &&
+            std::all_of(name.begin(), name.end(),
+                        [](unsigned char c) { return c >= '0' && c <= '9'; });
+        if (numeric) {
+          errno = 0;
+          char *end = nullptr;
+          const unsigned long uid = std::strtoul(name.c_str(), &end, 10);
+          if (errno == 0 && end != nullptr && *end == '\0' &&
+              uid <= std::numeric_limits<uid_t>::max()) {
+            if (struct passwd *pw = getpwuid(static_cast<uid_t>(uid)))
+              name = pw->pw_name;
+          }
+        }
+        tmp_acl_ready.insert(std::move(name));
       }
+    } else {
+      // [log-review] warn:降级——ACL 快照不可用时不能假设 ACL 已就绪，退回
+      // 逐用户 setfacl（每用户重写整张 ACL），下一轮重试；如实输出原因。
+      logger->warn("  /tmp ACL snapshot unavailable ({}), falling back to "
+                   "per-user setfacl",
+                   acl.stderr_output);
     }
   }
 
@@ -991,7 +1127,8 @@ int main(int argc, char *argv[]) {
       }
     }
 
-    // Pre-read /proc/self/mountinfo once for the whole user.
+    // Pre-read /proc/self/mountinfo once per ROUND (shared snapshot, see
+    // MountinfoSnapshot) and filter it per user.
     //
     // mountinfo_sources: target -> authoritative source path reconstructed from
     // the same-device filesystem root + root field (core::bind_source_of).
@@ -1004,29 +1141,23 @@ int main(int argc, char *argv[]) {
     std::unordered_map<std::string, bool> mountinfo_readonly;
     std::unordered_set<std::string> deleted_source_targets;
     {
-      std::ifstream mi("/proc/self/mountinfo");
-      if (mi) {
-        std::stringstream buf;
-        buf << mi.rdbuf();
-        const auto all = core::parse_mountinfo(buf.str());
-        const std::string home = home_dir.string();
-        for (const auto &e : all) {
-          if (e.root == "/")
-            continue;
-          if (e.target.compare(0, home.size(), home) != 0)
-            continue;
-          if (e.target.size() <= home.size())
-            continue;
-          ++layer_counts[e.target];
-          mountinfo_readonly[e.target] =
-              core::has_mount_option(e.options, "ro");
-          std::string abs_source = core::bind_source_of(all, e);
-          if (abs_source.empty())
-            continue;
-          if (core::strip_deleted_bind_marker(abs_source))
-            deleted_source_targets.insert(e.target);
-          mountinfo_sources[e.target] = abs_source;
-        }
+      const auto &all = g_mountinfo.get();
+      const std::string home = home_dir.string();
+      for (const auto &e : all) {
+        if (e.root == "/")
+          continue;
+        if (e.target.compare(0, home.size(), home) != 0)
+          continue;
+        if (e.target.size() <= home.size())
+          continue;
+        ++layer_counts[e.target];
+        mountinfo_readonly[e.target] = core::has_mount_option(e.options, "ro");
+        std::string abs_source = core::bind_source_of(all, e);
+        if (abs_source.empty())
+          continue;
+        if (core::strip_deleted_bind_marker(abs_source))
+          deleted_source_targets.insert(e.target);
+        mountinfo_sources[e.target] = abs_source;
       }
     }
 
@@ -1221,12 +1352,13 @@ int main(int argc, char *argv[]) {
       // stat(target) returns 0 (mount exists) but the file content is
       // stale or empty.  Compare source and target size/mtime to detect.
       {
-        struct stat src_st, tgt_stat;
-        bool src_ok = (::stat(mounted_source(mi).c_str(), &src_st) == 0);
-        bool tgt_ok = (::stat(target.c_str(), &tgt_stat) == 0);
-        if (src_ok && tgt_ok &&
-            (src_st.st_size != tgt_stat.st_size ||
-             src_st.st_mtime != tgt_stat.st_mtime)) {
+        const struct stat *src_st =
+            g_source_stat.get(mounted_source(mi).string());
+        struct stat tgt_stat;
+        const bool tgt_ok = (::stat(target.c_str(), &tgt_stat) == 0);
+        if (src_st != nullptr && tgt_ok &&
+            (src_st->st_size != tgt_stat.st_size ||
+             src_st->st_mtime != tgt_stat.st_mtime)) {
           repair("metadata mismatch (source replaced)");
           continue;
         }
@@ -1245,13 +1377,13 @@ int main(int argc, char *argv[]) {
       // healthy mount.  We skip inode check for virtual fstypes and rely
       // on Layer 1 (target ENOENT) instead.
       if (!is_virtual_source_path) {
-        struct stat src_st, tgt_st;
+        struct stat tgt_st;
         const fs::path cmp_src = mounted_source(mi);
-        bool src_ok = (::stat(cmp_src.c_str(), &src_st) == 0);
-        bool tgt_ok = (::stat(target.c_str(), &tgt_st) == 0);
-        if (src_ok && tgt_ok &&
-            (src_st.st_ino != tgt_st.st_ino ||
-             src_st.st_dev != tgt_st.st_dev)) {
+        const struct stat *src_st = g_source_stat.get(cmp_src.string());
+        const bool tgt_ok = (::stat(target.c_str(), &tgt_st) == 0);
+        if (src_st != nullptr && tgt_ok &&
+            (src_st->st_ino != tgt_st.st_ino ||
+             src_st->st_dev != tgt_st.st_dev)) {
           repair("inode mismatch (source replaced)");
           continue;
         }

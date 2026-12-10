@@ -63,6 +63,10 @@ public:
   static bool save(const Config &config, const fs::path &config_path);
   static Config create_default_config(const fs::path &config_path);
 
+  /// 返回自动生成配置使用的只读挂载清单（每实体 8 条）。
+  /// @return 相对主用户 home 的路径列表，顺序固定。
+  static std::vector<fs::path> default_mount_paths();
+
 private:
   static fs::path expand_path(const std::string &path);
   static fs::path resolve_home(const fs::path &path);

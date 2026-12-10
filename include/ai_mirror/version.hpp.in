@@ -36,6 +36,14 @@
 //               /tmp ACL 快照恒空、每用户每轮 setfacl 重写 605 条 ACL）；
 //               分片 60→30 用户/轮。实测单轮 5.0 s → 0.3 s，全量 601 用户
 //               71.4 s → 5.0 s)
+//
+// Last updated: 2026-12-10 (每实体挂载条目收敛到最小必要集：新增
+//               ConfigParser::default_mount_paths()（8 条，逐条标注消费方），
+//               自动生成的配置由 3 条改为同一份清单（原 3 条缺 .bash_profile
+//               导致登录 shell 无 rc、缺 .local/lib 导致 python CLI 失败）；
+//               固定清单剔除 ~/.share（源目录 0 条目）与 ~/.profile（各 home
+//               均有 .bash_profile，bash 从不读）。存量收敛仍走配置驱动：
+//               mount_watch 剪枝配置外 home 根级镜像 + am update 负责深层)
 
 #define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
 #define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@

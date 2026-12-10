@@ -1,3 +1,17 @@
+// DESIGN BACKGROUND
+// 配置文件（.ai-mirror.toml）加载/保存与默认值的唯一入口：安全校验（属主、权限、
+// 软链目标）→ TOML 解析 → 路径展开；自动生成配置的挂载清单由
+// default_mount_paths() 提供。
+//
+// DESIGN RATIONALE
+// 默认清单按「每条必须对应一个真实读取方」维护：缺 ~/.bash_profile 时登录 shell
+// 读不到 rc，缺 ~/.local/lib 时平台 python CLI
+// 缺失依赖；源目录为空（~/.share）与 bash 从不读取的 ~/.profile 不占挂载条目。
+//
+// EVIDENCE
+// 逐条目消费方取证与存量收敛：plan/20261210_mount-entries-reduction.md；
+// 单测：tests/unit/test_config_mount.cpp（defaults: eight minimal entries）。
+
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/core/path_key.hpp"
 #include "ai_mirror/security/path_validator.hpp"
@@ -401,14 +415,29 @@ Config ConfigParser::load_default() {
   return config;
 }
 
+std::vector<fs::path> ConfigParser::default_mount_paths() {
+  // 最小必要集，逐条取证见 plan/20261210_mount-entries-reduction.md：
+  //   ~/.bashrc, ~/.bash_profile  非登录 / 登录 shell 入口
+  //   ~/.hushlogin                0 字节，抑制登录 banner
+  //   ~/.gitconfig                git 身份与 safe.directory
+  //   ~/.git-complete.sh          由 bash_config/bashrc source
+  //   ~/.config                   bash_config/git/opencode 配置
+  //   ~/.local/bin                平台 CLI
+  //   ~/.local/lib                python user-site 依赖
+  // 已剔除 ~/.share（源目录 0 条目、无引用）与 ~/.profile（有
+  // .bash_profile 时 bash 从不读）。
+  return {
+      fs::path("~/.bashrc"),          fs::path("~/.bash_profile"),
+      fs::path("~/.hushlogin"),       fs::path("~/.gitconfig"),
+      fs::path("~/.git-complete.sh"), fs::path("~/.config"),
+      fs::path("~/.local/bin"),       fs::path("~/.local/lib"),
+  };
+}
+
 Config ConfigParser::create_default_config(const fs::path &config_path) {
   Config config;
   config.config_path = config_path;
-  config.mount.paths = {
-      fs::path("~/.bashrc"),
-      fs::path("~/.config"),
-      fs::path("~/.local/bin"),
-  };
+  config.mount.paths = default_mount_paths();
   config.ssh.key_type = "ed25519";
   // key_path: Leave empty to enable runtime auto-detection (id_ed25519 > id_rsa
   // > id_ecdsa > ai-mirror) ai_default_key: Public key path for authorizing

@@ -8,6 +8,10 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-11 (am wrapper 的 needs_sudo 列表加入 `bg`：`am bg` 需
+//               root 侧 systemd-run（--uid/--slice），非 root 主用户必须经
+//               sudo 提权；同时更新 wrapper 顶部命令分类注释)
+//
 // Last updated: 2026-12-11 (新增 `am bg <project> '<command>'`：root 侧用
 //               systemd-run 在 ai-bg.slice 创建 transient unit（--uid/--gid
 //               为目标 AI 用户、--working-directory=项目根、--collect），长任务

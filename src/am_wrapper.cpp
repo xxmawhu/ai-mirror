@@ -7,7 +7,8 @@
 //   - sudoers allows ai-mirror group to run specific ai-mirror-bin subcommands
 //
 // Commands requiring sudo (user/mount/chown operations):
-//   create, update, rm, force-destroy, mkdir, touch, cp, mv, auto-fix-all
+//   create, update, rm, force-destroy, mkdir, touch, cp, mv, auto-fix-all,
+//   frz, bg
 //
 // Commands NOT requiring sudo (read-only or ssh-based):
 //   cd, list, health, config, status, watch, init
@@ -38,7 +39,7 @@ static const char *REAL_BIN = "/usr/local/bin/ai-mirror-bin";
 static bool needs_sudo(const std::string &cmd) {
   static const char *sudo_cmds[] = {
       "create", "update", "rm",           "force-destroy", "mkdir", "touch",
-      "cp",     "mv",     "auto-fix-all", "frz",           nullptr,
+      "cp",     "mv",     "auto-fix-all", "frz",           "bg",    nullptr,
   };
   for (int i = 0; sudo_cmds[i]; i++) {
     if (cmd == sudo_cmds[i])

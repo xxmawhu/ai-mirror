@@ -8,6 +8,14 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-11 (am-mount-watch 每轮回收已删账号的
+//               user@<uid>.service.d 锁定 drop-in：新增 core/lockdown_dropin
+//               （目录名解析 / 首行管理标记 / 结构判据决策 / 删除前 UID 二次
+//               复核），仅当 UID 不存在且目录恰好只含本项目管理文件时删除，
+//               有删除才执行一次 daemon-reload；fixture 单测覆盖有效 UID 不删、
+//               悬空 UID 删、他人文件不删、符号链接不删、dry-run 不删
+//               （issue 75e4ccc9）)
+//
 // Last updated: 2026-12-11 (am wrapper 的 needs_sudo 列表加入 `bg`：`am bg` 需
 //               root 侧 systemd-run（--uid/--slice），非 root 主用户必须经
 //               sudo 提权；同时更新 wrapper 顶部命令分类注释)

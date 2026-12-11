@@ -37,6 +37,7 @@
 #include "ai_mirror/core/copy_file.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/linger.hpp"
+#include "ai_mirror/core/lockdown_dropin.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
 #include "ai_mirror/core/shared_home.hpp"
 #include "ai_mirror/core/user_manager.hpp"
@@ -1161,6 +1162,7 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
     int unrecoverable{0};   ///< stale mounts dropped for lack of any source
     int shared_migrated{0}; ///< per-entity mounts replaced by shared-view links
     int files_copied{0};    ///< copy_files 复制/更新次数
+    int orphan_dropins_pruned{0}; ///< 已删账号的 user@ 锁定 drop-in 回收数
   } stats;
   const auto cycle_start = std::chrono::steady_clock::now();
 
@@ -2327,6 +2329,42 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
     }
   }
 
+  // ── 回收已删账号的 systemd --user 锁定 drop-in（issue 75e4ccc9）──
+  // 写入侧只遍历现存 AI 用户，账号删除后 drop-in 永久残留；drop-in 以 UID
+  // 为键，UID 被新账号复用时会把新账号的 systemd --user 静默换成
+  // /bin/false。判据全部是结构事实（UID 不存在 + 目录恰好只有本项目锁定
+  // 文件 + 首行管理标记），任一不满足即跳过，绝不误删；主用户与现存 AI
+  // 用户的 UID 必然存在，因此天然落在跳过集合内。
+  {
+    const auto uid_alive = [](uid_t uid) { return ::getpwuid(uid) != nullptr; };
+    auto orphan_scan = core::prune_orphan_lockdown_dropins(
+        "/etc/systemd/system", uid_alive, g_dry_run);
+    if (!orphan_scan.error.empty()) {
+      logger->warn("orphan lockdown scan failed: {}", orphan_scan.error);
+    }
+    for (const auto &path : orphan_scan.removed) {
+      logger->info("  orphan lockdown drop-in {}: {}",
+                   g_dry_run ? "would remove" : "removed", path);
+    }
+    for (const auto &entry : orphan_scan.skipped) {
+      const bool benign =
+          entry.rfind("alive ", 0) == 0 || entry.rfind("root ", 0) == 0;
+      if (benign)
+        logger->debug("  orphan lockdown skip: {}", entry);
+      else
+        logger->warn("  orphan lockdown skip: {}", entry);
+    }
+    stats.orphan_dropins_pruned = static_cast<int>(orphan_scan.removed.size());
+    if (!orphan_scan.removed.empty() && !g_dry_run) {
+      auto reload =
+          utils::exec_safe("systemctl", {"systemctl", "daemon-reload"}, 30);
+      if (reload.exit_code != 0) {
+        logger->warn("systemctl daemon-reload failed after orphan cleanup: {}",
+                     reload.stderr_output);
+      }
+    }
+  }
+
   if (stats.drift_users > 0) {
     logger->info("mount config drift: {} user(s), {} missing mount(s), "
                  "{} mode change(s) — run 'am update <project>' for each "
@@ -2341,13 +2379,15 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
   logger->info("am-mount-watch finished{}: "
                "users={} of {} repaired={} dup_collapsed={} pruned={} "
                "unrecoverable={} shared_migrated={} files_copied={} "
-               "linger_disable_calls={} linger_disabled={} elapsed={:.1f}s",
+               "linger_disable_calls={} linger_disabled={} "
+               "orphan_dropins={} elapsed={:.1f}s",
                g_dry_run ? " (DRY RUN, nothing changed)" : "",
                sharded ? shard_processed : ai_users.size(),
                sharded ? shard_total : ai_users.size(), stats.repaired,
                stats.dup_collapsed, stats.pruned, stats.unrecoverable,
                stats.shared_migrated, stats.files_copied,
-               stats.linger_disable_calls, stats.linger_disabled, elapsed_s);
+               stats.linger_disable_calls, stats.linger_disabled,
+               stats.orphan_dropins_pruned, elapsed_s);
   g_cycle_done = true;
   if (!g_dry_run)
     breaker_reset();

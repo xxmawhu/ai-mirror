@@ -90,6 +90,7 @@ add_executable(am-mount-watch
     src/tools/mount_watch.cpp
     src/core/config.cpp
     src/core/graft.cpp
+    src/core/lockdown_dropin.cpp
     src/core/path_resolver.cpp
     src/core/shared_home.cpp
     src/core/copy_file.cpp

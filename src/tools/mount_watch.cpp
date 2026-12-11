@@ -122,6 +122,12 @@ static int g_instance_lock_fd = -1;
 /// 本轮已执行的挂载变更数（umount + bind 各计 1），受限额约束。
 static int g_repair_actions = 0;
 
+/// 本轮修复预算是否已用尽。耗尽属正常降载（下一轮继续），不是故障；
+/// 调用方据此区分「预算推迟」与「层确实剥离不掉」，避免把前者写成 error。
+static bool repair_budget_exhausted() {
+  return g_repair_actions >= kMaxRepairActionsPerCycle;
+}
+
 /// 连续异常轮数（0 = 正常）。
 static int breaker_read() {
   std::ifstream in(kBreakerPath);
@@ -1236,6 +1242,8 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
     }
   }
 
+  // 预算推迟只在一轮里提示一次：预算耗尽后每个用户都记一行会淹没日志。
+  bool prune_budget_logged = false;
   for (const auto &[username, home_dir] : ai_users) {
     // 时间预算在循环顶部判定：所有 continue 路径都已计入 shard_processed，
     // 游标推进量与真实处理量严格一致（不跳用户，也不重复卡死）。
@@ -1895,6 +1903,11 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
                      layers, tgt);
         continue;
       }
+      // 预算耗尽后继续尝试只会得到「拆不动」的假故障，整段推迟到下一轮。
+      if (repair_budget_exhausted()) {
+        logger->debug("  duplicate-layer collapse deferred (repair budget)");
+        break;
+      }
       const bool ro = mountinfo_readonly[tgt];
       logger->warn("  duplicate mount layers={} at {} -> collapsing to one",
                    layers, tgt);
@@ -2199,10 +2212,27 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
           continue;
         if (main_home.empty() || src.parent_path() != fs::path(main_home))
           continue;
+        // 预算已耗尽：本轮无法再剥离任何层，剩余目标整体推迟到下一轮。
+        // 这是正常降载，不是故障，故只在首次命中时记一条 info。
+        if (repair_budget_exhausted()) {
+          if (!prune_budget_logged) {
+            logger->info("repair budget {}/{} reached; remaining prune "
+                         "targets deferred to next cycle",
+                         g_repair_actions, kMaxRepairActionsPerCycle);
+            prune_budget_logged = true;
+          }
+          break;
+        }
         logger->warn("  mount not in config (home-root mirror), removing: {} "
                      "(src: {})",
                      tgt, src.string());
         if (detach_all_layers(tgt, layers) != 0) {
+          // 预算在剥离过程中耗尽：部分层已拆、剩余留待下一轮，同样不是故障。
+          if (repair_budget_exhausted()) {
+            logger->debug("  prune partially deferred (repair budget): {}",
+                          tgt);
+            continue;
+          }
           logger->error("  prune skipped, layers not detached: {}", tgt);
           continue;
         }

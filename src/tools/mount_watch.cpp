@@ -497,10 +497,18 @@ static bool do_umount(const fs::path &target) {
 /// 拆掉 target 上全部挂载层，返回剩余层数（0 = 已清空）。
 /// 终止性：每轮成功即剥离一层，max_layers 为进入时观测层数，故最多
 /// max_layers 轮；剥离结果由 core::mount_layer_count 复核，残留即失败。
-static int detach_all_layers(const std::string &target, int max_layers) {
+/// @param umount_failed 输出：是否出现真实剥离失败（预算耗尽的正常降载不算）
+static int detach_all_layers(const std::string &target, int max_layers,
+                             bool *umount_failed = nullptr) {
+  if (umount_failed != nullptr)
+    *umount_failed = false;
   for (int i = 0; i < max_layers; ++i) {
-    if (!do_umount(target))
+    if (!do_umount(target)) {
+      // 预算耗尽属正常降载，由调用方按 defer 记录；其余失败才是真故障。
+      if (umount_failed != nullptr && !repair_budget_exhausted())
+        *umount_failed = true;
       break;
+    }
   }
   if (g_dry_run)
     return 0; // 干跑不触碰内核，也不校验层数
@@ -2226,11 +2234,21 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
         logger->warn("  mount not in config (home-root mirror), removing: {} "
                      "(src: {})",
                      tgt, src.string());
-        if (detach_all_layers(tgt, layers) != 0) {
+        bool umount_failed = false;
+        if (detach_all_layers(tgt, layers, &umount_failed) != 0) {
           // 预算在剥离过程中耗尽：部分层已拆、剩余留待下一轮，同样不是故障。
           if (repair_budget_exhausted()) {
             logger->debug("  prune partially deferred (repair budget): {}",
                           tgt);
+            continue;
+          }
+          if (!umount_failed) {
+            // 层钉在已解链 dentry 上：路径已解析不到该挂载点，umount2 恒返回
+            // EINVAL 被 lazy_umount 视为已卸载，按路径不可剥离，只能由重启/
+            // 命名空间销毁回收（与 safe_remount 的残留层同类），不是本轮故障。
+            logger->warn("  prune deferred: layer(s) pinned to unlinked dentry "
+                         "(reclaimed on reboot): {}",
+                         tgt);
             continue;
           }
           logger->error("  prune skipped, layers not detached: {}", tgt);

@@ -8,6 +8,10 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-11 (am-mount-watch 残留层日志口径：钉在已解链 dentry
+//               上的层按路径不可剥离（umount2 恒 EINVAL），prune 分支改为
+//               warn「reclaimed on reboot」；仅真实 umount 失败保留 error)
+//
 // Last updated: 2026-12-11 (am-mount-watch 修复预算日志口径：预算耗尽导致的
 //               prune/叠层收敛推迟不再记 error（实测每轮 40+ 行假故障），
 //               改为每轮一条 info + 逐目标 debug，仅真实「层剥离不掉」保留 error)

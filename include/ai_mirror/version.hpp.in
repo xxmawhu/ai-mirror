@@ -8,7 +8,8 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
-// Last updated: 2026-12-11 (挂载机制收敛：只读项改为共享只读视图
+// Last updated: 2026-12-11 (共享视图 ro 重挂失败即摘除 rw 残留
+//               （避免把 group 写权限经全局视图共享给实体）；挂载机制收敛：只读项改为共享只读视图
 //               /var/lib/ai-mirror/share 下每项 1 条全局 ro bind + AI home 内
 //               符号链接（issue 3c0ef406），挂载总量不随实体数增长；新增
 //               SharedHome 与 --restore-bind 回滚路径；am-mount-watch 增加

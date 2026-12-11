@@ -1054,18 +1054,28 @@ SUDOERS
 
 	# 本机部署戳（issue 1268fc31）：记录本节点实际安装的 build 与共享目录，
 	# 供 am-mount-watch 与共享构建戳比对；原子写避免读到半截内容。
+	# 同一份内容再写一份到共享 release 仓的 .git/ 下：/var/lib 是本机目录，
+	# 从任一节点无法看到其他节点是否已收敛；.git/ 属共享簿记位置（不进发布
+	# 工作树），三节点各自的 deploy.<host> 可被任意节点直接读取采样。
 	local _host _installed_stamp
 	_host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)
 	_installed_stamp=$(deploy_scope_build_stamp "${PREFIX}/bin/${BIN_NAME}")
 	if [[ -n "$_installed_stamp" ]]; then
-		if ! write_stamp_atomic "${DATA_DIR}/deployed.${_host}" \
-			"build=${_installed_stamp}" \
-			"release_dir=${SCRIPT_DIR}" \
-			"build_dir=${BUILD_DIR}" \
-			"installed_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"; then
-			# [log-review] warn：部署戳失败只影响多节点收敛判定，不影响本节点运行
-			warn "写入本机部署戳失败: ${DATA_DIR}/deployed.${_host}"
-		fi
+		local _stamp_lines=(
+			"build=${_installed_stamp}"
+			"release_dir=${SCRIPT_DIR}"
+			"build_dir=${BUILD_DIR}"
+			"installed_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+		)
+		local _stamp_target
+		for _stamp_target in \
+			"${DATA_DIR}/deployed.${_host}" \
+			"${SCRIPT_DIR}/.git/deploy.${_host}"; do
+			if ! write_stamp_atomic "$_stamp_target" "${_stamp_lines[@]}"; then
+				# [log-review] warn：部署戳失败只影响多节点收敛判定，不影响本节点运行
+				warn "写入部署戳失败: ${_stamp_target}"
+			fi
+		done
 	fi
 
 	ok "安装 v${VERSION}"

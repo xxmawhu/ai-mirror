@@ -53,6 +53,32 @@ bool is_safe_username(const std::string &username) {
 
 } // namespace
 
+/// ALGORITHM: 目录不存在 → true（没有 linger 用户）；存在则要求是目录且可
+///           打开遍历。
+/// EDGE CASES:
+///   - ENOENT：返回 true（空目录等价，逐用户判定全部 false）
+///   - stat EACCES/EIO、非目录、目录不可打开：返回 false（调用方本轮跳过
+///     disable-linger，避免逐用户命中保守分支后串行打 D-Bus）
+bool linger_state_available_in(const std::filesystem::path &linger_dir) {
+  std::error_code ec;
+  const bool exists = std::filesystem::exists(linger_dir, ec);
+  if (ec) {
+    return false;
+  }
+  if (!exists) {
+    return true;
+  }
+  if (!std::filesystem::is_directory(linger_dir, ec) || ec) {
+    return false;
+  }
+  std::filesystem::directory_iterator probe(linger_dir, ec);
+  return !ec;
+}
+
+bool linger_state_available() {
+  return linger_state_available_in(std::filesystem::path(kLingerStateDir));
+}
+
 /// ALGORITHM: 校验用户名 → stat linger_dir/username → 返回 exists。
 /// EDGE CASES:
 ///   - 非法用户名：返回 true（保守，宁可多调一次 disable-linger）

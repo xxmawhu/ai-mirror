@@ -99,6 +99,7 @@ add_executable(am-mount-watch
     src/core/ai_user_home.cpp
     src/core/ai_user_index.cpp
     src/core/linger.cpp
+    src/core/logind_session.cpp
     src/security/path_validator.cpp
     src/daemon/mount_cleaner.cpp
     src/utils/shell.cpp

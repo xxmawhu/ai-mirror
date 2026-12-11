@@ -39,6 +39,7 @@
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/linger.hpp"
 #include "ai_mirror/core/lockdown_dropin.hpp"
+#include "ai_mirror/core/logind_session.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
 #include "ai_mirror/core/shared_home.hpp"
 #include "ai_mirror/core/user_manager.hpp"
@@ -1066,13 +1067,30 @@ static void check_deploy_convergence() {
     logger->warn("deploy converge: cannot build systemd-run argv: {}", error);
     return;
   }
+  // 固定 unit 名互斥：先查一次是否已在运行，避免每轮 drift 都撞一次
+  // "already loaded" 并把它记成 warning（2026-12-11 实测 10:05/10:25 各一次）。
+  // 只读查询，不改变任何状态。
+  {
+    const auto active = utils::exec_safe(
+        "systemctl", {"systemctl", "is-active", "--quiet", kDeployUnit}, 5);
+    if (!active.timed_out && active.exit_code == 0) {
+      logger->info("deploy converge: previous deployment still running in {}, "
+                   "skip",
+                   kDeployUnit);
+      return;
+    }
+  }
   const auto result = utils::exec_safe("systemd-run", argv, 60);
   if (result.timed_out) {
     logger->warn("deploy converge: systemd-run timed out");
     return;
   }
   if (result.exit_code != 0) {
-    if (result.stderr_output.find("already exists") != std::string::npos) {
+    const bool already_loaded =
+        result.stderr_output.find("already exists") != std::string::npos ||
+        result.stderr_output.find("already loaded") != std::string::npos ||
+        result.stderr_output.find("already active") != std::string::npos;
+    if (already_loaded) {
       // 固定 unit 名互斥：上一轮触发的部署仍在执行，属正常节流。
       logger->info("deploy converge: previous deployment still running, skip");
     } else {
@@ -1389,6 +1407,18 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
     }
   }
 
+  // linger 标记目录整体不可读时，is_linger_enabled() 按保守策略对每个用户
+  // 返回 true，会退化成逐用户串行 D-Bus 调用（issue 20261211_100134 的
+  // 39–43 分钟成因）。目录可用性每轮只判一次；不可用则本轮跳过 linger
+  // 执行，下轮重试，避免把观测失败放大成 login1 压力。
+  const bool linger_state_ok = core::linger_state_available();
+  if (!linger_state_ok) {
+    // [log-review] warn：只影响一轮 linger 压制，不影响挂载巡检
+    logger->warn("linger state dir {} unavailable; skipping disable-linger "
+                 "this cycle (retry next cycle)",
+                 std::string(core::kLingerStateDir));
+  }
+
   // 预算推迟只在一轮里提示一次：预算耗尽后每个用户都记一行会淹没日志。
   bool prune_budget_logged = false;
   for (const auto &[username, home_dir] : ai_users) {
@@ -1669,7 +1699,7 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
           // 这一项不进台账：AI 用户可自助 enable-linger，被改回就会复活
           // session scope（本机 497 个 failed session-*.scope 的来源），
           // 而校验代价只是 1 次 stat，必须每轮做。
-          if (core::is_linger_enabled(username)) {
+          if (linger_state_ok && core::is_linger_enabled(username)) {
             stats.linger_disable_calls++;
             auto linger = utils::exec_safe(
                 "loginctl", {"loginctl", "disable-linger", username}, 5);
@@ -2510,6 +2540,23 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
                  stats.drift_mode_changed);
   }
 
+  // 会话水位（issue 20261211_100134）：只读 /run/systemd/sessions，不调
+  // D-Bus。closing 计数给出被 session-*.scope 钉住、尚未回收的记录数；
+  // 达到 am 软上限时 am cd 会开始拒绝新会话，必须让运维提前看到。
+  std::string session_err;
+  const auto sessions =
+      core::snapshot_logind_sessions("/run/systemd/sessions", &session_err);
+  if (!sessions.readable) {
+    // [log-review] warn：会话观测失败不阻断巡检
+    logger->warn("cannot read logind sessions ({}): {}",
+                 "/run/systemd/sessions", session_err);
+  } else if (sessions.total >= core::kLogindSessionSoftLimit) {
+    logger->error("logind sessions {} >= am soft limit {}: am cd is refusing "
+                  "new sessions; run server-manager "
+                  "restart-logind-clear-stale-sessions.sh as root",
+                  sessions.total, core::kLogindSessionSoftLimit);
+  }
+
   const double elapsed_s = std::chrono::duration<double>(
                                std::chrono::steady_clock::now() - cycle_start)
                                .count();
@@ -2517,14 +2564,16 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
                "users={} of {} repaired={} dup_collapsed={} pruned={} "
                "unrecoverable={} shared_migrated={} files_copied={} "
                "linger_disable_calls={} linger_disabled={} "
-               "orphan_dropins={} elapsed={:.1f}s",
+               "orphan_dropins={} sessions={} sessions_closing={} "
+               "elapsed={:.1f}s",
                g_dry_run ? " (DRY RUN, nothing changed)" : "",
                sharded ? shard_processed : ai_users.size(),
                sharded ? shard_total : ai_users.size(), stats.repaired,
                stats.dup_collapsed, stats.pruned, stats.unrecoverable,
                stats.shared_migrated, stats.files_copied,
                stats.linger_disable_calls, stats.linger_disabled,
-               stats.orphan_dropins_pruned, elapsed_s);
+               stats.orphan_dropins_pruned, sessions.total, sessions.closing,
+               elapsed_s);
 
   // 部署收敛放在巡检收尾：本轮挂载修复已完成，且触发失败不影响巡检结论。
   check_deploy_convergence();

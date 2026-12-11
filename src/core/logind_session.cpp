@@ -27,21 +27,45 @@
 
 #include "ai_mirror/core/logind_session.hpp"
 
+#include <fstream>
+#include <string>
 #include <system_error>
 
 namespace ai_mirror::core {
 namespace fs = std::filesystem;
 
-unsigned count_logind_sessions(const fs::path &dir, std::string *error) {
-  unsigned count = 0;
+namespace {
+
+/// 会话状态文件是否为 `STATE=closing`。
+/// ALGORITHM: 逐行读取直至匹配 `STATE=` 前缀；文件在扫描与打开之间被
+///           logind 回收时按非 closing 处理（下一轮重新计数）。
+bool is_closing_session_file(const fs::path &path) {
+  std::ifstream in(path);
+  if (!in)
+    return false;
+  std::string line;
+  // 终止：每次迭代消费一行，输入流有限；getline 在 EOF 返回 false。
+  while (std::getline(in, line)) {
+    if (line.rfind("STATE=", 0) == 0)
+      return line == "STATE=closing";
+  }
+  return false;
+}
+
+} // namespace
+
+SessionSnapshot snapshot_logind_sessions(const fs::path &dir,
+                                         std::string *error) {
+  SessionSnapshot snapshot;
   std::error_code ec;
   fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied,
                             ec);
   if (ec) {
     if (error != nullptr)
       *error = ec.message();
-    return 0;
+    return snapshot;
   }
+  snapshot.readable = true;
   for (const auto &entry : it) {
     const std::string name = entry.path().filename().string();
     // `<id>.ref` 是 logind 的引用计数文件，不是会话本身。
@@ -50,9 +74,15 @@ unsigned count_logind_sessions(const fs::path &dir, std::string *error) {
     std::error_code sec;
     if (!fs::is_regular_file(entry.path(), sec))
       continue;
-    ++count;
+    ++snapshot.total;
+    if (is_closing_session_file(entry.path()))
+      ++snapshot.closing;
   }
-  return count;
+  return snapshot;
+}
+
+unsigned count_logind_sessions(const fs::path &dir, std::string *error) {
+  return snapshot_logind_sessions(dir, error).total;
 }
 
 bool allow_new_interactive_session(unsigned session_count,

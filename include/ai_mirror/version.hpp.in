@@ -8,6 +8,22 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-11 (install.sh 部署戳双写：本机
+//               /var/lib/ai-mirror/deployed.<host> 供 drift 判定，
+//               共享 <release>/.git/deploy.<host> 供三节点收敛核对)
+//
+// Last updated: 2026-12-11 (部署收敛节流：drift 触发前先 systemctl
+//               is-active ai-mirror-deploy-converge，active 则跳过；
+//               systemd-run 失败分类补 already loaded/active 文案，
+//               不再把固定 unit 互斥误报为 warning)
+//
+// Last updated: 2026-12-11 (logind 风暴复盘加固（issue 20261211_100134）：
+//               core/logind_session 新增 snapshot_logind_sessions（total/
+//               closing/readable，只读 /run/systemd/sessions）；am-mount-watch
+//               每轮输出 sessions=/sessions_closing=，达到 4096 软上限记
+//               error；core/linger 新增 linger_state_available(_in)，目录
+//               不可读时本轮跳过 disable-linger，避免退回逐用户串行 D-Bus)
+//
 // Last updated: 2026-12-11 (am-mount-watch 每轮回收已删账号的
 //               user@<uid>.service.d 锁定 drop-in：新增 core/lockdown_dropin
 //               （目录名解析 / 首行管理标记 / 结构判据决策 / 删除前 UID 二次

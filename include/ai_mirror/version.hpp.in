@@ -16,19 +16,10 @@
 //               悬空 UID 删、他人文件不删、符号链接不删、dry-run 不删
 //               （issue 75e4ccc9）)
 //
-// Last updated: 2026-12-11 (am wrapper 的 needs_sudo 列表加入 `bg`：`am bg` 需
-//               root 侧 systemd-run（--uid/--slice），非 root 主用户必须经
-//               sudo 提权；同时更新 wrapper 顶部命令分类注释)
-//
-// Last updated: 2026-12-11 (新增 `am bg <project> '<command>'`：root 侧用
-//               systemd-run 在 ai-bg.slice 创建 transient unit（--uid/--gid
-//               为目标 AI 用户、--working-directory=项目根、--collect），长任务
-//               脱离 am cd 的 session-*.scope；user@<uid>.service 的
-//               /bin/false 锁定与禁用 linger 保持不变。更正 logind 会话泄漏
-//               根因：closing 会话在 scope cgroup 非空期间不可回收，/bin/false
-//               是放大器而非触发点，重启 logind 只清记录不清 scope/进程
-//               （issue 5443fe5f）；exec_safe 白名单加入 systemd-run，新增
-//               test_bg_unit)
+// Last updated: 2026-12-11 (删除 `am bg` 子命令并冻结该通道：用户裁决新增 bg
+//               属严重违规；移除 cmd_bg / core/bg_unit / test_bg_unit / wrapper
+//               needs_sudo 条目与 docs/completion；user@<uid>.service 的
+//               /bin/false 锁定与禁用 linger 不变)
 //
 // Last updated: 2026-12-11 (am-mount-watch 残留层日志口径：钉在已解链 dentry
 //               上的层按路径不可剥离（umount2 恒 EINVAL），prune 分支改为

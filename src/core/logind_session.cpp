@@ -15,8 +15,7 @@
 // 2h+），但取消了 AI 用户用 systemd --user / systemd-run --user
 // 把长任务移出会话 cgroup 的唯一 手段；`setsid nohup` 只换 session id，cgroup
 // 不变，因此它是泄漏的放大器。 重启 logind 只丢弃会话状态文件记录，不动 scope
-// 与进程（实测 38 个 scope 的 会话记录已消失、进程仍活）；`am bg` 提供脱离会话
-// cgroup 的后台通道。
+// 与进程（实测 38 个 scope 的 会话记录已消失、进程仍活）。
 //
 // DESIGN RATIONALE
 // 1. am 侧无法阻止每次交互 SSH 注册会话（ssh -tt 语义 + root.md 的 SSH-only
@@ -70,9 +69,7 @@ std::string session_limit_reason(unsigned session_count, unsigned soft_limit) {
          "restarting "
          "systemd-logind only drops session records, not the pinned scopes or "
          "processes (server-manager: "
-         "scripts/restart-logind-clear-stale-sessions.sh). Use `am bg "
-         "<project> "
-         "'<command>'` for long-running work so it leaves the session cgroup.";
+         "scripts/restart-logind-clear-stale-sessions.sh).";
 }
 
 } // namespace ai_mirror::core

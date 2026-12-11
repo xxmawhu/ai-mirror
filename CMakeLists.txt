@@ -47,7 +47,6 @@ set(AI_MIRROR_SOURCES
     src/core/shared_home.cpp
     src/core/copy_file.cpp
     src/core/logind_session.cpp
-    src/core/bg_unit.cpp
     src/core/ai_user_hash.cpp
     src/core/ai_user_home.cpp
     src/core/ai_user_index.cpp

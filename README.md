@@ -282,25 +282,6 @@ am cd <path>
 
 ---
 
-### `bg` — 后台任务（脱离会话 cgroup）
-
-```bash
-am bg <project_path> '<command>'
-```
-
-在 AI 项目内启动后台任务，任务属于独立 transient unit（`ai-bg.slice`），
-不再留在 `am cd` 的 `session-*.scope` 中。`user@<uid>.service` 的
-`/bin/false` 锁定与禁用 linger 保持不变。
-
-- unit 名 `am-bg-<ai_user>-<nonce>`，以 AI 用户身份、项目根为工作目录运行；
-- 输出落 journal：`journalctl -u <unit> -f`；
-- 任务结束后 unit 自动回收（`--collect`）。
-
-用于回放、研究脚本、`timed-issue` 等长任务，避免 `am cd` 会话因 scope
-内残留进程永久停在 `closing`。
-
----
-
 ### `rm` — 删除项目
 
 ```bash

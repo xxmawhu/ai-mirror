@@ -14,7 +14,7 @@
 #  Subcommand and option definitions (kept in sync with src/cli/parser.cpp)
 # ===========================================================================
 
-_am_subcommands="create mkdir cp mv touch cd bg list health force-destroy rm config status update watch init"
+_am_subcommands="create mkdir cp mv touch cd list health force-destroy rm config status update watch init"
 
 _am_global_opts="-h --help -v --verbose"
 
@@ -26,7 +26,6 @@ declare -A _am_cmd_opts=(
 	[mv]="-h --help -f --force"
 	[touch]="-h --help"
 	[cd]="-h --help"
-	[bg]="-h --help"
 	[list]="-h --help"
 	[health]="-h --help"
 	[force - destroy]="-h --help"
@@ -331,16 +330,6 @@ _am_completion() {
 		projects=$(_am_get_projects "$cur")
 		_am_comp_words "$projects" "$cur"
 		_am_comp_dirs "$cur"
-		;;
-
-	bg)
-		# bg <project_path> '<command>'
-		if [[ $n_positionals -le 1 ]]; then
-			local projects
-			projects=$(_am_get_projects "$cur")
-			_am_comp_words "$projects" "$cur"
-			_am_comp_dirs "$cur"
-		fi
 		;;
 
 	rm | update)

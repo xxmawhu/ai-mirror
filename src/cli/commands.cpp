@@ -1,7 +1,7 @@
 #include "ai_mirror/cli/commands.hpp"
 #include "ai_mirror/core/ai_user_hash.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
-#include "ai_mirror/core/bg_unit.hpp"
+
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/core/copy_file.hpp"
 #include "ai_mirror/core/graft.hpp"
@@ -2883,102 +2883,6 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
       std::cout << j.dump() << std::endl;
     }
   }
-  return 0;
-}
-
-// 在 AI 项目内启动脱离 logind 会话 cgroup 的后台任务（issue 5443fe5f）。
-// `am cd` 的 ssh 会话由 pam_systemd 注册，长任务留在 session-*.scope 会让
-// 会话永久 closing；本命令由 root 侧创建 transient unit（ai-bg.slice），
-// 保留 user@<uid>.service 的 /bin/false 锁定与禁用 linger。
-int cmd_bg(const std::string &path, const std::string &command, bool verbose) {
-  const std::string main_user = utils::get_effective_username();
-
-  // 与 am cd 相同：纯词法解析，不 stat 目标路径（stale BeeGFS bind mount
-  // 上的 stat 会进入不可中断 D 状态）。
-  fs::path target = core::PathResolver::resolve_lexical(path, main_user);
-  if (target.empty()) {
-    std::cerr << "Cannot resolve path: " << path << std::endl;
-    return 1;
-  }
-  const std::string target_str = target.string();
-  if (!utils::validate_path_no_shell_metachars(target_str)) {
-    std::cerr << "Path contains disallowed characters" << std::endl;
-    return 1;
-  }
-  if (target_str == "/") {
-    std::cerr << "Path traversal detected: resolves to root directory"
-              << std::endl;
-    return 1;
-  }
-
-  AiUserLookup lookup = lookup_ai_user_for_path(target, main_user);
-  if (!lookup.state) {
-    std::cerr << "error: no AI user is mapped to " << target_str << std::endl;
-    return 1;
-  }
-
-  const auto config = core::ConfigParser::load_default();
-  const std::string ai_user = lookup.state->username;
-  if (!validate_ai_user_ownership(ai_user, main_user, config.user.prefix)) {
-    std::cerr << "error: invalid AI user: '" << ai_user << "' (not managed by '"
-              << main_user << "')" << std::endl;
-    return 1;
-  }
-
-  // uid/gid 以 /etc/passwd 为准，避免 .am_status 与账号库不一致。
-  const struct passwd *pw = ::getpwnam(ai_user.c_str());
-  if (pw == nullptr) {
-    std::cerr << "error: AI user '" << ai_user
-              << "' is not present in /etc/passwd" << std::endl;
-    return 1;
-  }
-  const fs::path home = (pw->pw_dir != nullptr && pw->pw_dir[0] == '/')
-                            ? fs::path(pw->pw_dir)
-                            : fs::path(lookup.state->home_dir);
-  fs::path project = lookup.state->project_path;
-  if (project.empty()) {
-    project = lookup.matched_target;
-  }
-
-  const std::string nonce =
-      std::to_string(::getpid()) + "-" +
-      std::to_string(static_cast<unsigned long long>(
-          std::chrono::system_clock::now().time_since_epoch().count()));
-
-  core::BgUnitSpec spec;
-  std::string error;
-  if (!core::build_bg_unit_spec(ai_user, pw->pw_uid, pw->pw_gid, home, project,
-                                command, nonce, &spec, &error)) {
-    std::cerr << "error: " << error << std::endl;
-    return 1;
-  }
-
-  const utils::ShellResult result = utils::exec_safe("systemd-run", spec.argv);
-  if (result.timed_out) {
-    std::cerr << "error: systemd-run timed out" << std::endl;
-    return 1;
-  }
-  if (result.exit_code != 0) {
-    std::cerr << "error: systemd-run failed (exit " << result.exit_code << ")";
-    const std::string detail = !result.stderr_output.empty()
-                                   ? result.stderr_output
-                                   : result.stdout_output;
-    if (!detail.empty()) {
-      std::cerr << ": " << detail;
-    }
-    std::cerr << std::endl;
-    return 1;
-  }
-
-  if (verbose) {
-    utils::get_logger()->info("am bg started {} as {} (uid={}) in {}",
-                              spec.unit_name, ai_user, pw->pw_uid,
-                              project.string());
-  }
-  std::cout << "started " << spec.unit_name << "\n"
-            << "  user: " << ai_user << " (uid=" << pw->pw_uid << ")\n"
-            << "  cwd: " << project.string() << "\n"
-            << "  logs: journalctl -u " << spec.unit_name << " -f\n";
   return 0;
 }
 

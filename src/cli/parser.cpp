@@ -103,21 +103,6 @@ int parse_and_run(int argc, char **argv) {
                    "输出 shell 赋值（_am_action/_am_path/_am_user 等），"
                    "供 am init bash 的 shell 函数直接 eval");
 
-  // bg
-  std::string bg_path;
-  std::string bg_command;
-  auto *bg_cmd = app.add_subcommand(
-      "bg", "后台任务\n"
-            "  在 AI 项目内启动脱离 logind 会话 cgroup 的后台任务。\n"
-            "  transient unit 位于 ai-bg.slice，保留 user@<uid>.service 的\n"
-            "  /bin/false 锁定；输出落 journal。\n"
-            "  用法: am bg <项目路径> '<命令>'");
-  bg_cmd->add_option("project_path", bg_path, "项目目录路径")->required();
-  bg_cmd
-      ->add_option("command", bg_command,
-                   "要执行的 shell 命令（用引号包裹整条命令）")
-      ->required();
-
   // frz
   std::string frz_path;
   auto *frz_cmd = app.add_subcommand(
@@ -263,8 +248,6 @@ int parse_and_run(int argc, char **argv) {
     return ret;
   } else if (cd_cmd->parsed()) {
     return cmd_cd(cd_path, verbose, cd_dry_run, cd_shell);
-  } else if (bg_cmd->parsed()) {
-    return cmd_bg(bg_path, bg_command, verbose);
   } else if (app.got_subcommand("list")) {
     return cmd_list(verbose);
   } else if (app.got_subcommand("health")) {

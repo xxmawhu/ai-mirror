@@ -281,6 +281,21 @@ Config ConfigParser::load(const fs::path &config_path) {
           utils::get_logger()->warn("Config field error: {}", field_err);
         }
       }
+      if (mount.as_table().contains("copy_files")) {
+        try {
+          auto copy_files =
+              toml::get<std::vector<std::string>>(mount["copy_files"]);
+          for (const auto &p : copy_files) {
+            config.mount.raw_copy_files.push_back(p);
+            config.mount.copy_files.push_back(expand_path(p));
+          }
+        } catch (const std::exception &e) {
+          std::string field_err = std::string("mount.copy_files: ") + e.what();
+          config.load_error +=
+              (config.load_error.empty() ? "" : "; ") + field_err;
+          utils::get_logger()->warn("Config field error: {}", field_err);
+        }
+      }
     }
 
     if (data.as_table().contains("ssh")) {
@@ -533,6 +548,15 @@ bool ConfigParser::save(const Config &config, const fs::path &config_path) {
   } else {
     oss << "write_paths = [\n";
     for (const auto &p : config.mount.write_paths) {
+      oss << "    \"" << toml_escape(p.string()) << "\",\n";
+    }
+    oss << "]\n";
+  }
+  if (config.mount.copy_files.empty()) {
+    oss << "copy_files = []\n";
+  } else {
+    oss << "copy_files = [\n";
+    for (const auto &p : config.mount.copy_files) {
       oss << "    \"" << toml_escape(p.string()) << "\",\n";
     }
     oss << "]\n";

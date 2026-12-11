@@ -8,6 +8,14 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-11 (新增 [mount].copy_files：主用户单文件（shell 入口/
+//               gitconfig）复制到 AI home 而非 bind，属主保留主用户 UID/GID、权限
+//               无写位（有执行位 0555，否则 0444），历史 bind 层先剥离再临时文件+
+//               rename 原子替换，内容/属主/权限一致即跳过；am cd 增加 logind 会话
+//               闸门（/run/systemd/sessions 计到 4096 即拒绝新建交互 SSH，fail-
+//               closed 报错）与按 AI 用户隔离的 ControlMaster 连接复用，防 systemd
+//               v255 硬编码 8192 会话上限被打满（issue 3a6cfe88）)
+//
 // Last updated: 2026-12-11 (mount-watch 由 timer + oneshot 两个 systemd unit
 //               改为单一常驻 daemon（--daemon 进程内 5 分钟调度 + 0..30s 错峰
 //               抖动，无信号捕获，超预算看门狗 _exit(3) 交由 Restart=on-failure

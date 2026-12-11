@@ -30,6 +30,9 @@ struct Config {
   struct MountConfig {
     std::vector<fs::path> paths;       // 只读挂载列表
     std::vector<fs::path> write_paths; // 可读可写挂载列表
+    // 复制文件列表：不做挂载，把主用户文件复制到 AI home，属主为主用户、
+    // 权限无写位（脚本保留执行位）。用于 shell 入口等单文件配置项。
+    std::vector<fs::path> copy_files;
     // 共享只读视图根目录：非空时，`paths` 的每一项只做 1 条全局 ro bind，
     // 各 AI 用户 home 内用符号链接指向该视图（issue 3c0ef406）。
     // 空字符串关闭共享视图，退回每实体 bind（回滚路径）。
@@ -39,6 +42,7 @@ struct Config {
     // 必须保留原文才能按「主用户 home」重新展开。
     std::vector<std::string> raw_paths;
     std::vector<std::string> raw_write_paths;
+    std::vector<std::string> raw_copy_files;
   } mount;
 
   struct SSHConfig {

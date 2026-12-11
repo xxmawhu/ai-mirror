@@ -2,8 +2,10 @@
 #include "ai_mirror/core/ai_user_hash.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/config.hpp"
+#include "ai_mirror/core/copy_file.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/linger.hpp"
+#include "ai_mirror/core/logind_session.hpp"
 #include "ai_mirror/core/path_key.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
 #include "ai_mirror/core/shared_home.hpp"
@@ -792,6 +794,43 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   }
   // 迁移改变了内核挂载表：后续归属修复/陈旧清理必须看最新状态。
   ctx.graft->invalidate_cache();
+
+  // copy_files：主用户文件复制到 AI home（不挂载）。属主设为主用户，AI 用户
+  // 不是 owner → 不能 chmod；权限无写位（源有执行位时 0555，否则 0444）。
+  // 目标上的历史 bind 层先剥离，再由 ensure_copy 原子替换。
+  if (!ctx.config.mount.raw_copy_files.empty()) {
+    struct passwd *main_pw = getpwnam(main_user.c_str());
+    if (main_pw == nullptr) {
+      utils::get_logger()->warn(
+          "copy_files: cannot resolve main user '{}', skipped", main_user);
+    } else {
+      const fs::path main_home_dir(main_pw->pw_dir);
+      for (const auto &raw : ctx.config.mount.raw_copy_files) {
+        const fs::path source = core::expand_against_home(raw, main_home_dir);
+        std::error_code rel_ec;
+        const fs::path rel = fs::relative(source, main_home_dir, rel_ec);
+        if (rel_ec || rel.empty() || rel.native().rfind("..", 0) == 0) {
+          utils::get_logger()->warn(
+              "copy_files: '{}' is outside main home {}, skipped", raw,
+              main_home_dir.string());
+          continue;
+        }
+        const fs::path target = fs::path(home_dir) / rel;
+        std::string err;
+        const auto outcome = core::ensure_copy(source, target, main_pw->pw_uid,
+                                               main_pw->pw_gid, &err);
+        if (outcome == core::CopyOutcome::copied) {
+          fixes++;
+          utils::get_logger()->info("Copied {} -> {} (owner {}, read-only)",
+                                    source.string(), target.string(),
+                                    main_user);
+        } else if (outcome == core::CopyOutcome::failed) {
+          utils::get_logger()->warn("copy_files: {} -> {} failed: {}",
+                                    source.string(), target.string(), err);
+        }
+      }
+    }
+  }
 
   for (const auto &plan : mount_plans) {
     const fs::path &source = plan.source;
@@ -2451,6 +2490,43 @@ static std::string build_remote_cmd(const std::string &target_path) {
          " 2>/dev/null || true; cd " + quoted + " && exec bash -l";
 }
 
+// 交互 SSH 连接复用（issue 3a6cfe88）：ControlPath 目录与 socket。
+// 目录必须是 euid 所有的真实目录（末端软链接拒绝）且 0700，避免同机其他
+// 用户抢占或复用 socket；socket 按 ai_user 隔离。
+static fs::path interactive_control_dir(const fs::path &home) {
+  return home / ".ssh" / "am-ctl";
+}
+
+static fs::path interactive_control_path(const fs::path &home,
+                                         const std::string &ai_user) {
+  return interactive_control_dir(home) / (ai_user + ".sock");
+}
+
+/// 创建/收紧 ControlPath 目录。成功返回空字符串，失败返回原因。
+static std::string prepare_control_dir(const fs::path &dir) {
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  struct stat st{};
+  if (::lstat(dir.c_str(), &st) != 0)
+    return std::string("stat ") + dir.string() + ": " + strerror(errno);
+  if (!S_ISDIR(st.st_mode))
+    return "not a directory (or is a symlink): " + dir.string();
+  if (st.st_uid != ::geteuid())
+    return "not owned by effective user: " + dir.string();
+  if ((st.st_mode & 0077) != 0 && ::chmod(dir.c_str(), 0700) != 0)
+    return std::string("chmod 0700 ") + dir.string() + ": " + strerror(errno);
+  return {};
+}
+
+/// 当前进程 euid 的 home（wrapper 经 sudo 后为 /root）。直接 exec ssh 时
+/// 复用 socket 必须与执行 ssh 的身份一致，不能用 SUDO_UID 的 home。
+static fs::path process_euid_home() {
+  const struct passwd *pw = ::getpwuid(::geteuid());
+  if (pw != nullptr && pw->pw_dir != nullptr && pw->pw_dir[0] == '/')
+    return fs::path(pw->pw_dir);
+  return {};
+}
+
 // Execute ssh in a forked child process, connecting stdin/stdout/stderr
 // directly to the terminal. This replaces the old am.sh ssh -tt wrapper.
 static int exec_ssh_interactive(const std::string &ai_user,
@@ -2461,8 +2537,8 @@ static int exec_ssh_interactive(const std::string &ai_user,
 
   std::string host = ai_user + "@localhost";
 
-  // Build argv: ssh -tt -i key -o IdentitiesOnly=yes -o
-  // StrictHostKeyChecking=accept-new -o UserKnownHostsFile=... user@host
+  // Build argv: ssh -tt [ControlMaster options] -i key -o IdentitiesOnly=yes
+  // -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=... user@host
   // remote_cmd
   std::vector<std::string> args_str = {
       "/usr/bin/ssh", "-tt",
@@ -2473,8 +2549,29 @@ static int exec_ssh_interactive(const std::string &ai_user,
       "-i",           ssh_key,
       "-o",           "IdentitiesOnly=yes",
       "-o",           "StrictHostKeyChecking=accept-new",
-      "-o",           "UserKnownHostsFile=" + known_hosts,
-      host,           remote_cmd};
+      "-o",           "UserKnownHostsFile=" + known_hosts};
+  // 连接复用：同一 AI 用户 60s 内复用一条传输，降低 TCP/认证开销。
+  // 注意：复用不减少每次交互 channel 注册的 logind 会话数，会话上界由
+  // cmd_cd 的闸门保证（见 core/logind_session.hpp）。
+  const fs::path euid_home = process_euid_home();
+  if (!euid_home.empty()) {
+    const std::string ctl_err =
+        prepare_control_dir(interactive_control_dir(euid_home));
+    if (ctl_err.empty()) {
+      args_str.push_back("-o");
+      args_str.push_back("ControlMaster=auto");
+      args_str.push_back("-o");
+      args_str.push_back("ControlPath=" +
+                         interactive_control_path(euid_home, ai_user).string());
+      args_str.push_back("-o");
+      args_str.push_back("ControlPersist=60");
+    } else {
+      // 目录不可安全使用：放弃复用，不阻断登录（fail-open 仅限传输层优化）。
+      utils::get_logger()->warn("ssh connection reuse disabled: {}", ctl_err);
+    }
+  }
+  args_str.push_back(host);
+  args_str.push_back(remote_cmd);
 
   std::vector<char *> argv;
   argv.reserve(args_str.size() + 1);
@@ -2528,7 +2625,13 @@ static void print_shell_decision(const nlohmann::json &j) {
               << utils::shell_escape(j.value("known_hosts", "")) << "\n";
     std::cout << "_am_remote_cmd="
               << utils::shell_escape(j.value("remote_cmd", "")) << "\n";
+    std::cout << "_am_control_path="
+              << utils::shell_escape(j.value("control_path", "")) << "\n";
   }
+  // 拒绝新建会话（issue 3a6cfe88）：shell 函数把原因打到 stderr 并返回非 0。
+  const std::string reason = j.value("reason", "");
+  if (!reason.empty())
+    std::cout << "_am_reason=" << utils::shell_escape(reason) << "\n";
 }
 
 // 目标是否位于平台工作区别名（/ai，或该别名的真实路径）之下。
@@ -2658,6 +2761,56 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
         (fs::path(utils::get_effective_home()) / ".ssh" / "known_hosts")
             .string();
 
+    // 会话闸门（issue 3a6cfe88）：systemd v255 的 logind 会话上限硬编码
+    // 8192，打满后整机新登录不再获得会话。am 侧在软上限（一半）即 fail-
+    // closed，拒绝新建交互 SSH 会话，保留系统登录与运维余量。
+    std::string session_err;
+    const unsigned session_count =
+        core::count_logind_sessions("/run/systemd/sessions", &session_err);
+    if (!session_err.empty()) {
+      // 状态未知不拒绝服务；如实告警，由闸门用 0 计数放行。
+      utils::get_logger()->warn("Cannot count logind sessions ({}): {}",
+                                "/run/systemd/sessions", session_err);
+    }
+    const bool session_allowed = core::allow_new_interactive_session(
+        session_count, core::kLogindSessionSoftLimit);
+    // shell 函数以调用者身份执行 ssh，复用 socket 必须落在调用者 home；
+    // 直接 exec 路径由 exec_ssh_interactive 用 euid home 另行计算。
+    const fs::path caller_home(utils::get_effective_home());
+    const std::string control_path =
+        caller_home.empty()
+            ? std::string{}
+            : interactive_control_path(caller_home, ai_user).string();
+
+    if (!session_allowed) {
+      const std::string reason = core::session_limit_reason(
+          session_count, core::kLogindSessionSoftLimit);
+      if (shell_output) {
+        nlohmann::json j;
+        j["action"] = "ssh-refused";
+        j["path"] = target_str;
+        j["reason"] = reason;
+        j["session_count"] = session_count;
+        j["session_limit"] = core::kLogindSessionSoftLimit;
+        print_shell_decision(j);
+        // 非 0 让 shell 包装层走错误路径：重新执行本命令打印原因，
+        // 不 eval 决策、不建立 SSH 连接（验收要求退出码 1）。
+        return 1;
+      }
+      if (dry_run) {
+        nlohmann::json j;
+        j["action"] = "ssh-refused";
+        j["path"] = target_str;
+        j["reason"] = reason;
+        j["session_count"] = session_count;
+        j["session_limit"] = core::kLogindSessionSoftLimit;
+        std::cout << j.dump() << std::endl;
+        return 1;
+      }
+      std::cerr << "error: " << reason << std::endl;
+      return 1;
+    }
+
     // Convert main user's target path to the path the AI user can access.
     fs::path ai_user_target = core::PathResolver::ai_user_access_path(
         matched_target, state->project_path, state->home_dir, ai_user,
@@ -2678,6 +2831,9 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
       j["remote_cmd"] = remote_cmd;
       j["ssh_key"] = ssh_key;
       j["known_hosts"] = known_hosts;
+      j["control_path"] = control_path;
+      j["session_count"] = session_count;
+      j["session_limit"] = core::kLogindSessionSoftLimit;
       if (shell_output) {
         print_shell_decision(j);
       } else {
@@ -3994,6 +4150,7 @@ _am() {
 		# Phase 1+2: 一次调用拿到 shell 赋值并直接 eval（不启动解释器、无临时文件）。
 		# 二进制用单引号转义所有值，路径含空格/引号也安全。
 		local _am_action _am_path _am_user _am_ssh_key _am_known_hosts _am_remote_cmd _am_note
+		local _am_control_path _am_reason
 		local _am_shell_out
 		_am_shell_out=$("$_am_real_bin" "$@" --dry-run --shell 2>/dev/null)
 		local ret=$?
@@ -4011,6 +4168,11 @@ _am() {
 			[[ -n "$_am_note" ]] && echo "[am] $_am_note" >&2
 			builtin cd "$_am_path" 2>/dev/null
 			return 0
+		elif [[ "$_am_action" == "ssh-refused" ]]; then
+			# logind 会话耗尽保护（issue 3a6cfe88）：到软上限即拒绝新建，
+			# 明确报错，不静默降级为无会话登录。
+			echo "[am] $_am_reason" >&2
+			return 1
 		elif [[ "$_am_action" == "ssh" ]]; then
 			echo "✨🌟🪄🔮🌀🔮🪄🌟✨"
 			# Run SSH directly — raw terminal, no capture.
@@ -4021,7 +4183,16 @@ _am() {
 				local _am_escaped_path="${_am_path//\'/\'\\\'\'}"
 				_am_remote_cmd="git config --global --add safe.directory '${_am_escaped_path}' 2>/dev/null || true; cd '${_am_escaped_path}' && exec bash -l"
 			fi
-			ssh -tt -i "$_am_ssh_key" \
+			# 连接复用（issue 3a6cfe88）：同一 AI 用户 60s 内复用一条 SSH
+			# 传输，降低 TCP/认证开销。socket 目录必须私有（0700）。
+			local -a _am_ctl_opts=()
+			if [[ -n "$_am_control_path" ]]; then
+				local _am_ctl_dir="${_am_control_path%/*}"
+				( umask 077; mkdir -p "$_am_ctl_dir" ) 2>/dev/null
+				chmod 700 "$_am_ctl_dir" 2>/dev/null
+				_am_ctl_opts=(-o ControlMaster=auto -o ControlPath="$_am_control_path" -o ControlPersist=60)
+			fi
+			ssh -tt "${_am_ctl_opts[@]}" -i "$_am_ssh_key" \
 				-o ConnectTimeout=10 \
 				-o ConnectionAttempts=1 \
 				-o ServerAliveInterval=5 \

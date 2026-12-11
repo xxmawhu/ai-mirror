@@ -398,6 +398,15 @@ paths = [
 ]
 write_paths = []
 
+# copy_files: 复制到 ai-user home 的文件（不挂载）
+# 属主保留主用户 UID，权限无写位：源有执行位为 0555，否则 0444；
+# ai-user 可读、可执行，不能修改内容或权限。目标上的历史 bind 层会先剥离。
+# 适用单文件（.bashrc/.gitconfig 等），目录仍用 paths 挂载。
+# copy_files = [
+#     "~/.bashrc",
+#     "~/.gitconfig",
+# ]
+
 # write_paths 示例：ai-user 需要写入的共享目录（挂载后可读可写）
 # 注意：am 只改变挂载模式，不修改源目录属主与权限；
 #       源目录本身须对 ai-user 可写（如 owner 为 ai-user，或 group/other 有 w）。

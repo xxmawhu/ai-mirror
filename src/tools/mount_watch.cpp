@@ -34,6 +34,7 @@
 
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/config.hpp"
+#include "ai_mirror/core/copy_file.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/linger.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
@@ -768,6 +769,37 @@ shared_plan_for_user(const core::Config &cfg, const std::string &main_user,
   return out;
 }
 
+/// 计算 copy_files 条目相对主用户 home 的路径。
+/// 不复用 fs::relative（内含 weakly_canonical，按用户重复调用会放大到
+/// 每轮 1800 次元数据查询）；这里只做前缀匹配，越界返回空。
+static fs::path copy_relative(const std::string &raw,
+                              const std::string &main_home) {
+  std::string rel;
+  if (raw == "~")
+    return {};
+  if (raw.rfind("~/", 0) == 0) {
+    rel = raw.substr(2);
+  } else {
+    std::string home = main_home;
+    while (home.size() > 1 && home.back() == '/')
+      home.pop_back();
+    if (raw.size() > home.size() && raw.compare(0, home.size(), home) == 0 &&
+        raw[home.size()] == '/') {
+      rel = raw.substr(home.size() + 1);
+    } else {
+      return {};
+    }
+  }
+  if (rel.empty() || rel.front() == '/')
+    return {};
+  fs::path p(rel);
+  for (const auto &part : p) {
+    if (part == "..")
+      return {};
+  }
+  return p;
+}
+
 /// 共享视图是否已就绪：本路径恰好 1 层、只读、且源未解链。
 /// 用本轮 mountinfo 快照判定（不重读 /proc），避免每用户重复整表解析。
 static bool shared_mount_ready(const fs::path &share_path) {
@@ -1114,6 +1146,7 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
     int pruned{0};          ///< config-external home-root mounts removed
     int unrecoverable{0};   ///< stale mounts dropped for lack of any source
     int shared_migrated{0}; ///< per-entity mounts replaced by shared-view links
+    int files_copied{0};    ///< copy_files 复制/更新次数
   } stats;
   const auto cycle_start = std::chrono::steady_clock::now();
 
@@ -1595,6 +1628,97 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
                                         m.target, shared_root_used);
                            }),
             expected_mounts.end());
+      }
+    }
+    // ================================================================
+    // copy_files：主用户文件复制到 AI home（不挂载，属主为主用户）
+    // ================================================================
+    // [mount].copy_files 列出的单文件（shell 入口等）不做 bind，直接复制：
+    // 属主保留主用户 UID/GID（AI 用户不是 owner，不能 chmod/chown），权限
+    // 无写位（源有执行位时 0555，否则 0444）。目标上的历史 bind 层先剥离，
+    // 再由 ensure_copy 以临时文件 + rename 原子替换；内容/属主/权限全一致
+    // 时跳过，避免每轮重写触发 BeeGFS 元数据更新。
+    std::unordered_set<std::string> copy_targets;
+    bool copy_changed = false;
+    if (!main_user.empty() && !restore_bind) {
+      const std::string copy_main_home = local_home(main_user);
+      struct passwd *copy_pw =
+          copy_main_home.empty() ? nullptr : getpwnam(main_user.c_str());
+      if (copy_pw == nullptr) {
+        if (!copy_main_home.empty())
+          logger->warn("  user {}: cannot resolve main user '{}', copy_files "
+                       "skipped",
+                       username, main_user);
+      } else {
+        auto merge_copy = [&](const fs::path &cfg_path) {
+          std::error_code cec;
+          if (cfg_path.empty() || !fs::exists(cfg_path, cec))
+            return;
+          const std::string key = cfg_path.string();
+          auto cit = g_config_cache.find(key);
+          if (cit == g_config_cache.end())
+            cit =
+                g_config_cache.emplace(key, core::ConfigParser::load(cfg_path))
+                    .first;
+          const core::Config &ucfg = cit->second;
+          if (!ucfg.loaded || ucfg.mount.raw_copy_files.empty())
+            return;
+          for (const auto &raw : ucfg.mount.raw_copy_files) {
+            const fs::path rel = copy_relative(raw, copy_main_home);
+            if (rel.empty()) {
+              logger->warn("  user {}: copy_files entry '{}' is outside main "
+                           "home {}, skipped",
+                           username, raw, copy_main_home);
+              continue;
+            }
+            const fs::path source =
+                core::expand_against_home(raw, copy_main_home);
+            const fs::path target = home_dir / rel;
+            copy_targets.insert(target.string());
+            if (g_dry_run) {
+              logger->info("[dry-run] would copy {} -> {} (owner {}, "
+                           "read-only)",
+                           source.string(), target.string(), main_user);
+              continue;
+            }
+            std::string err;
+            const auto outcome = core::ensure_copy(
+                source, target, copy_pw->pw_uid, copy_pw->pw_gid, &err);
+            if (outcome == core::CopyOutcome::copied) {
+              stats.files_copied++;
+              copy_changed = true;
+              logger->info("  user {}: copied {} -> {} (owner {}, read-only)",
+                           username, source.string(), target.string(),
+                           main_user);
+            } else if (outcome == core::CopyOutcome::failed) {
+              logger->warn("  user {}: copy_files {} -> {} failed: {}",
+                           username, source.string(), target.string(), err);
+            }
+          }
+        };
+        merge_copy((user_info && !user_info->project_path.empty()
+                        ? fs::path(user_info->project_path)
+                        : home_dir) /
+                   ".ai-mirror.toml");
+        merge_copy(fs::path(copy_main_home) / ".ai-mirror.toml");
+      }
+    }
+    if (!copy_targets.empty()) {
+      const std::size_t before = expected_mounts.size();
+      // 已复制目标是普通文件，若仍留在期望列表，Layer 1b 会判“kernel 缺
+      // 挂载”并重建 per-entity bind，抵消复制。
+      expected_mounts.erase(
+          std::remove_if(expected_mounts.begin(), expected_mounts.end(),
+                         [&](const core::MountInfo &m) {
+                           return copy_targets.count(m.target) != 0;
+                         }),
+          expected_mounts.end());
+      const bool state_pruned = expected_mounts.size() != before;
+      if ((copy_changed || state_pruned) && !g_dry_run) {
+        // 内核挂载表与 .am_status 都需更新：复制已剥离历史 bind，台账里的
+        // 旧挂载条目必须移除，否则下一轮又被判缺失并重建。
+        g_mountinfo.invalidate();
+        persist_state(username, home_dir, prefix);
       }
     }
     // --restore-bind: 显式回滚路径（迁移的单向保险）。把共享视图链接换回
@@ -2168,14 +2292,14 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
                                .count();
   logger->info("am-mount-watch finished{}: "
                "users={} of {} repaired={} dup_collapsed={} pruned={} "
-               "unrecoverable={} shared_migrated={} linger_disable_calls={} "
-               "linger_disabled={} elapsed={:.1f}s",
+               "unrecoverable={} shared_migrated={} files_copied={} "
+               "linger_disable_calls={} linger_disabled={} elapsed={:.1f}s",
                g_dry_run ? " (DRY RUN, nothing changed)" : "",
                sharded ? shard_processed : ai_users.size(),
                sharded ? shard_total : ai_users.size(), stats.repaired,
                stats.dup_collapsed, stats.pruned, stats.unrecoverable,
-               stats.shared_migrated, stats.linger_disable_calls,
-               stats.linger_disabled, elapsed_s);
+               stats.shared_migrated, stats.files_copied,
+               stats.linger_disable_calls, stats.linger_disabled, elapsed_s);
   g_cycle_done = true;
   if (!g_dry_run)
     breaker_reset();

@@ -147,6 +147,7 @@ static std::string resolve_command(const std::string &cmd) {
       {"setfacl", "/usr/bin/setfacl"},
       {"systemctl", "/usr/bin/systemctl"},
       {"loginctl", "/usr/bin/loginctl"},
+      {"systemd-run", "/usr/bin/systemd-run"},
   };
 
   if (cmd.find('/') != std::string::npos) {
@@ -296,11 +297,12 @@ ShellResult exec_safe(const std::string &file,
   }
 
   static const std::set<std::string> ALLOWED_COMMANDS = {
-      "mount",      "umount",   "chmod",    "chown",     "chgrp",   "useradd",
-      "userdel",    "groupadd", "groupdel", "usermod",   "passwd",  "gpasswd",
-      "ssh-keygen", "mkdir",    "cp",       "mv",        "getent",  "findmnt",
-      "which",      "ssh",      "pkill",    "ps",        "su",      "crontab",
-      "kill",       "getfacl",  "setfacl",  "systemctl", "loginctl"};
+      "mount",   "umount",  "chmod",      "chown",    "chgrp",
+      "useradd", "userdel", "groupadd",   "groupdel", "usermod",
+      "passwd",  "gpasswd", "ssh-keygen", "mkdir",    "cp",
+      "mv",      "getent",  "findmnt",    "which",    "ssh",
+      "pkill",   "ps",      "su",         "crontab",  "kill",
+      "getfacl", "setfacl", "systemctl",  "loginctl", "systemd-run"};
   std::string cmd_name = fs::path(file).filename().string();
   if (ALLOWED_COMMANDS.find(cmd_name) == ALLOWED_COMMANDS.end()) {
     return {-1, "", "command not in allowed list: " + cmd_name};

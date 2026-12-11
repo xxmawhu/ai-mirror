@@ -1,6 +1,7 @@
 #include "ai_mirror/cli/commands.hpp"
 #include "ai_mirror/core/ai_user_hash.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
+#include "ai_mirror/core/bg_unit.hpp"
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/core/copy_file.hpp"
 #include "ai_mirror/core/graft.hpp"
@@ -2653,6 +2654,64 @@ static bool path_under_workspace_alias(const fs::path &target) {
   return core::path_is_under(target, real);
 }
 
+/// 项目路径 → AI 用户查找结果。`matched_target` 是命中索引/状态的路径形态
+/// （原始路径或 `kWorkspaceAlias` 真实路径），供后续 AI 用户路径映射使用。
+struct AiUserLookup {
+  std::optional<core::UserInfo> state;
+  fs::path matched_target;
+};
+
+// 项目 → AI 用户：只读本机索引（/var/lib/ai-mirror/projects）、/home 下的
+// .am_status 与 /etc/passwd，绝不触碰目标挂载点，因此不存在 stat 挂死风险。
+// 平台工作区别名（kWorkspaceAlias，用户日常输入形态）与索引/状态登记的真实
+// 路径可能不同；只按输入路径查找会全链 Miss，静默退化为本地 cd。两种形态
+// 都查，命中后统一用命中形态做后续映射。
+static AiUserLookup lookup_ai_user_for_path(const fs::path &target,
+                                            const std::string &main_user) {
+  const fs::path alias_target =
+      core::PathResolver::resolve_alias_prefix(target, core::kWorkspaceAlias);
+  std::vector<fs::path> lookup_targets{target};
+  if (alias_target != target) {
+    lookup_targets.push_back(alias_target);
+  }
+
+  auto find_state_in_ancestors = [](const fs::path &candidate) {
+    for (fs::path probe = candidate;
+         !probe.empty() && probe != "/" && probe != "/home";
+         probe = probe.parent_path()) {
+      if (auto hit = core::UserManager::read_state_for_path_no_stat(probe)) {
+        return hit;
+      }
+    }
+    return std::optional<core::UserInfo>{};
+  };
+
+  AiUserLookup result;
+  for (const auto &candidate : lookup_targets) {
+    if (auto hit = find_state_in_ancestors(candidate)) {
+      result.state = std::move(hit);
+      result.matched_target = candidate;
+      return result;
+    }
+  }
+
+  // legacy 布局（home == 项目目录）兜底：一次 passwd 扫描覆盖整条祖先链。
+  // 覆盖 `..._<6hex>` 与人类可读 `<prefix><main_user>_<目录名>` 两种历史命名
+  // （后者曾由读取项目目录内的 .am_status 命中，零 stat
+  // 改造后必须靠名字结构）。
+  for (const auto &candidate : lookup_targets) {
+    if (auto hit = core::UserManager::find_legacy_ai_user_containing(
+            candidate, main_user)) {
+      result.state = std::move(hit);
+      result.matched_target = candidate;
+      return result;
+    }
+  }
+
+  result.matched_target = target;
+  return result;
+}
+
 int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
            bool shell_output) {
   std::string main_user = utils::get_effective_username();
@@ -2679,57 +2738,10 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
     return 1;
   }
 
-  // 项目 → AI 用户查找：只读本机索引（/var/lib/ai-mirror/projects）、/home
-  // 下的 .am_status 与 /etc/passwd，绝不触碰目标挂载点，因此不存在 stat
-  // 挂死风险。命中 AI 项目前不加载配置文件（load_default 会在 BeeGFS home
-  // 上多次 stat + 解析 toml，实测 3.4ms，是本地 cd 的主要耗时）。
-  //
-  // 平台工作区别名（kWorkspaceAlias，用户日常输入形态）与索引/状态登记的
-  // 真实路径可能不同；只按输入路径查找会全链 Miss，静默退化为本地 cd
-  // （用户看到「am cd 没有切换用户」）。两种形态都查，命中后统一用命中形态
-  // 做后续映射。
-  const fs::path alias_target =
-      core::PathResolver::resolve_alias_prefix(target, core::kWorkspaceAlias);
-  std::vector<fs::path> lookup_targets{target};
-  if (alias_target != target) {
-    lookup_targets.push_back(alias_target);
-  }
-
-  auto find_state_in_ancestors = [](const fs::path &candidate) {
-    for (fs::path probe = candidate;
-         !probe.empty() && probe != "/" && probe != "/home";
-         probe = probe.parent_path()) {
-      if (auto hit = core::UserManager::read_state_for_path_no_stat(probe)) {
-        return hit;
-      }
-    }
-    return std::optional<core::UserInfo>{};
-  };
-
-  std::optional<core::UserInfo> state;
-  fs::path matched_target = target;
-  for (const auto &candidate : lookup_targets) {
-    if (auto hit = find_state_in_ancestors(candidate)) {
-      state = std::move(hit);
-      matched_target = candidate;
-      break;
-    }
-  }
-
-  // legacy 布局（home == 项目目录）兜底：一次 passwd 扫描覆盖整条祖先链。
-  // 覆盖 `..._<6hex>` 与人类可读 `<prefix><main_user>_<目录名>` 两种历史命名
-  // （后者曾由读取项目目录内的 .am_status 命中，零 stat
-  // 改造后必须靠名字结构）。
-  if (!state) {
-    for (const auto &candidate : lookup_targets) {
-      if (auto hit = core::UserManager::find_legacy_ai_user_containing(
-              candidate, main_user)) {
-        state = std::move(hit);
-        matched_target = candidate;
-        break;
-      }
-    }
-  }
+  // 项目 → AI 用户查找（只读本机索引/状态/passwd，不 stat 目标）。
+  AiUserLookup lookup = lookup_ai_user_for_path(target, main_user);
+  std::optional<core::UserInfo> state = std::move(lookup.state);
+  const fs::path matched_target = lookup.matched_target;
 
   if (state) {
     auto config = core::ConfigParser::load_default();
@@ -2871,6 +2883,102 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
       std::cout << j.dump() << std::endl;
     }
   }
+  return 0;
+}
+
+// 在 AI 项目内启动脱离 logind 会话 cgroup 的后台任务（issue 5443fe5f）。
+// `am cd` 的 ssh 会话由 pam_systemd 注册，长任务留在 session-*.scope 会让
+// 会话永久 closing；本命令由 root 侧创建 transient unit（ai-bg.slice），
+// 保留 user@<uid>.service 的 /bin/false 锁定与禁用 linger。
+int cmd_bg(const std::string &path, const std::string &command, bool verbose) {
+  const std::string main_user = utils::get_effective_username();
+
+  // 与 am cd 相同：纯词法解析，不 stat 目标路径（stale BeeGFS bind mount
+  // 上的 stat 会进入不可中断 D 状态）。
+  fs::path target = core::PathResolver::resolve_lexical(path, main_user);
+  if (target.empty()) {
+    std::cerr << "Cannot resolve path: " << path << std::endl;
+    return 1;
+  }
+  const std::string target_str = target.string();
+  if (!utils::validate_path_no_shell_metachars(target_str)) {
+    std::cerr << "Path contains disallowed characters" << std::endl;
+    return 1;
+  }
+  if (target_str == "/") {
+    std::cerr << "Path traversal detected: resolves to root directory"
+              << std::endl;
+    return 1;
+  }
+
+  AiUserLookup lookup = lookup_ai_user_for_path(target, main_user);
+  if (!lookup.state) {
+    std::cerr << "error: no AI user is mapped to " << target_str << std::endl;
+    return 1;
+  }
+
+  const auto config = core::ConfigParser::load_default();
+  const std::string ai_user = lookup.state->username;
+  if (!validate_ai_user_ownership(ai_user, main_user, config.user.prefix)) {
+    std::cerr << "error: invalid AI user: '" << ai_user << "' (not managed by '"
+              << main_user << "')" << std::endl;
+    return 1;
+  }
+
+  // uid/gid 以 /etc/passwd 为准，避免 .am_status 与账号库不一致。
+  const struct passwd *pw = ::getpwnam(ai_user.c_str());
+  if (pw == nullptr) {
+    std::cerr << "error: AI user '" << ai_user
+              << "' is not present in /etc/passwd" << std::endl;
+    return 1;
+  }
+  const fs::path home = (pw->pw_dir != nullptr && pw->pw_dir[0] == '/')
+                            ? fs::path(pw->pw_dir)
+                            : fs::path(lookup.state->home_dir);
+  fs::path project = lookup.state->project_path;
+  if (project.empty()) {
+    project = lookup.matched_target;
+  }
+
+  const std::string nonce =
+      std::to_string(::getpid()) + "-" +
+      std::to_string(static_cast<unsigned long long>(
+          std::chrono::system_clock::now().time_since_epoch().count()));
+
+  core::BgUnitSpec spec;
+  std::string error;
+  if (!core::build_bg_unit_spec(ai_user, pw->pw_uid, pw->pw_gid, home, project,
+                                command, nonce, &spec, &error)) {
+    std::cerr << "error: " << error << std::endl;
+    return 1;
+  }
+
+  const utils::ShellResult result = utils::exec_safe("systemd-run", spec.argv);
+  if (result.timed_out) {
+    std::cerr << "error: systemd-run timed out" << std::endl;
+    return 1;
+  }
+  if (result.exit_code != 0) {
+    std::cerr << "error: systemd-run failed (exit " << result.exit_code << ")";
+    const std::string detail = !result.stderr_output.empty()
+                                   ? result.stderr_output
+                                   : result.stdout_output;
+    if (!detail.empty()) {
+      std::cerr << ": " << detail;
+    }
+    std::cerr << std::endl;
+    return 1;
+  }
+
+  if (verbose) {
+    utils::get_logger()->info("am bg started {} as {} (uid={}) in {}",
+                              spec.unit_name, ai_user, pw->pw_uid,
+                              project.string());
+  }
+  std::cout << "started " << spec.unit_name << "\n"
+            << "  user: " << ai_user << " (uid=" << pw->pw_uid << ")\n"
+            << "  cwd: " << project.string() << "\n"
+            << "  logs: journalctl -u " << spec.unit_name << " -f\n";
   return 0;
 }
 

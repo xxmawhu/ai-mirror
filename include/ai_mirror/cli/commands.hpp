@@ -24,6 +24,7 @@ int cmd_touch(const std::string &path, const std::string &ai_user,
               bool verbose);
 int cmd_cd(const std::string &path, bool verbose, bool dry_run = false,
            bool shell_output = false);
+int cmd_bg(const std::string &path, const std::string &command, bool verbose);
 int cmd_list(bool verbose);
 int cmd_health(bool verbose);
 int cmd_force_destroy(const std::string &project_or_user, bool verbose);

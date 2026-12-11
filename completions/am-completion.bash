@@ -14,7 +14,7 @@
 #  Subcommand and option definitions (kept in sync with src/cli/parser.cpp)
 # ===========================================================================
 
-_am_subcommands="create mkdir cp mv touch cd list health force-destroy rm config status update watch init"
+_am_subcommands="create mkdir cp mv touch cd bg list health force-destroy rm config status update watch init"
 
 _am_global_opts="-h --help -v --verbose"
 
@@ -26,6 +26,7 @@ declare -A _am_cmd_opts=(
 	[mv]="-h --help -f --force"
 	[touch]="-h --help"
 	[cd]="-h --help"
+	[bg]="-h --help"
 	[list]="-h --help"
 	[health]="-h --help"
 	[force - destroy]="-h --help"
@@ -43,7 +44,8 @@ declare -A _am_cmd_opts=(
 
 _am_debug() {
 	if [[ ${_AM_COMP_DEBUG:-0} == "1" ]]; then
-		local file="${_AM_COMP_DEBUG_FILE:-/tmp/am-completion-debug.log}"
+		local file="${_AM_COMP_DEBUG_FILE:-${HOME}/.cache/am-completion-debug.log}"
+		mkdir -p "${file%/*}" 2>/dev/null
 		echo "$@" >>"$file"
 	fi
 }
@@ -131,14 +133,15 @@ _am_extract_paths() {
 	local path
 	while [[ "$content" =~ \"([^\"]+)\" ]]; do
 		path="${BASH_REMATCH[1]}"
-		content="${content#*\"${BASH_REMATCH[1]}\"}"
+		local needle="\"${BASH_REMATCH[1]}\""
+		content="${content#*"$needle"}"
 		# Expand ~ and {user}
 		path="${path//\{user\}/$(whoami)}"
-		if [[ "$path" == "~/"* ]]; then
-			path="${HOME}/${path#~/}"
-		elif [[ "$path" == "~" ]]; then
-			path="$HOME"
-		fi
+		local tilde="~"
+		case "$path" in
+		"$tilde") path="$HOME" ;;
+		"$tilde/"*) path="${HOME}/${path#"$tilde/"}" ;;
+		esac
 		if [[ -d "$path" ]]; then
 			_arr+=("$path")
 		fi
@@ -186,14 +189,11 @@ _am_comp_words() {
 	local wordlist="$1"
 	local cur="$2"
 
-	# Build a temp file to safely pass word list to compgen -W
-	# (avoids xargs splitting words on spaces)
-	local tmpfile
-	tmpfile=$(mktemp -t am-comp.XXXXXX) || return
-	trap 'rm -f "$tmpfile"' RETURN
-
-	printf '%s\n' $wordlist >"$tmpfile" 2>/dev/null
-	COMPREPLY+=($(compgen -W "$(cat "$tmpfile")" -- "$cur"))
+	# compgen -W takes a whitespace-separated word list; mapfile keeps one
+	# completion per line without word-splitting command substitution.
+	local -a matches
+	mapfile -t matches < <(compgen -W "$wordlist" -- "$cur")
+	COMPREPLY+=("${matches[@]}")
 }
 
 # ===========================================================================
@@ -202,7 +202,9 @@ _am_comp_words() {
 
 _am_comp_files() {
 	local cur="$1"
-	COMPREPLY+=($(compgen -f -- "$cur"))
+	local -a matches
+	mapfile -t matches < <(compgen -f -- "$cur")
+	COMPREPLY+=("${matches[@]}")
 }
 
 # ===========================================================================
@@ -211,7 +213,9 @@ _am_comp_files() {
 
 _am_comp_dirs() {
 	local cur="$1"
-	COMPREPLY+=($(compgen -d -- "$cur"))
+	local -a matches
+	mapfile -t matches < <(compgen -d -- "$cur")
+	COMPREPLY+=("${matches[@]}")
 }
 
 # ===========================================================================
@@ -238,7 +242,6 @@ _am_count_positionals() {
 _am_completion() {
 	# Directly use COMP_WORDS and COMP_CWORD (no dependency on _init_completion)
 	local cur="${COMP_WORDS[COMP_CWORD]}"
-	local prev="${COMP_WORDS[COMP_CWORD - 1]}"
 	local words=("${COMP_WORDS[@]}")
 	local cword="${COMP_CWORD}"
 
@@ -263,8 +266,8 @@ _am_completion() {
 	#  Level 0: completing the subcommand itself (or global options)
 	# -----------------------------------------------------------------------
 	if [[ -z "$cmd" || $cword -le $cmd_idx ]]; then
-		COMPREPLY+=($(compgen -W "$_am_subcommands" -- "$cur"))
-		COMPREPLY+=($(compgen -W "$_am_global_opts" -- "$cur"))
+		_am_comp_words "$_am_subcommands" "$cur"
+		_am_comp_words "$_am_global_opts" "$cur"
 		return
 	fi
 
@@ -273,7 +276,7 @@ _am_completion() {
 	# -----------------------------------------------------------------------
 	if [[ "$cur" == -* ]]; then
 		local opts="${_am_cmd_opts[$cmd]:--h --help}"
-		COMPREPLY+=($(compgen -W "$opts" -- "$cur"))
+		_am_comp_words "$opts" "$cur"
 		return
 	fi
 
@@ -328,6 +331,16 @@ _am_completion() {
 		projects=$(_am_get_projects "$cur")
 		_am_comp_words "$projects" "$cur"
 		_am_comp_dirs "$cur"
+		;;
+
+	bg)
+		# bg <project_path> '<command>'
+		if [[ $n_positionals -le 1 ]]; then
+			local projects
+			projects=$(_am_get_projects "$cur")
+			_am_comp_words "$projects" "$cur"
+			_am_comp_dirs "$cur"
+		fi
 		;;
 
 	rm | update)

@@ -8,6 +8,16 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-11 (新增 `am bg <project> '<command>'`：root 侧用
+//               systemd-run 在 ai-bg.slice 创建 transient unit（--uid/--gid
+//               为目标 AI 用户、--working-directory=项目根、--collect），长任务
+//               脱离 am cd 的 session-*.scope；user@<uid>.service 的
+//               /bin/false 锁定与禁用 linger 保持不变。更正 logind 会话泄漏
+//               根因：closing 会话在 scope cgroup 非空期间不可回收，/bin/false
+//               是放大器而非触发点，重启 logind 只清记录不清 scope/进程
+//               （issue 5443fe5f）；exec_safe 白名单加入 systemd-run，新增
+//               test_bg_unit)
+//
 // Last updated: 2026-12-11 (am-mount-watch 残留层日志口径：钉在已解链 dentry
 //               上的层按路径不可剥离（umount2 恒 EINVAL），prune 分支改为
 //               warn「reclaimed on reboot」；仅真实 umount 失败保留 error)

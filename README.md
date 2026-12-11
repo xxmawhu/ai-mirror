@@ -131,7 +131,7 @@ cp completions/am-completion.bash ~/.local/share/bash-completion/completions/am
 安装后新终端自动生效，或执行 `source ~/.bashrc` 立即启用。
 
 **补齐功能**：
-- 子命令补齐：`am <tab>` → create, cd, rm, list, status, health, update, watch...
+- 子命令补齐：`am <tab>` → create, cd, bg, rm, list, status, health, update, watch...
 - 参数补齐：`am create <tab>` → 项目目录补齐（基于 `~/.ai-mirror.toml` 的 `allowed_bases`）
 - 用户名补齐：`am rm <tab>` → 动态查询 `am list` 获取 ai-user 名称
 - 选项补齐：`am create -<tab>` → `-h --help`
@@ -279,6 +279,25 @@ am cd <path>
 - **ai-user 项目目录**：通过 SSH 登录到 AI 用户，并 `cd` 到目标路径
 
 > **跨共享盘支持**: ai-user 检测基于路径结构而非 UID，在 NFS/BeeGFS 等共享存储上也能正确识别。
+
+---
+
+### `bg` — 后台任务（脱离会话 cgroup）
+
+```bash
+am bg <project_path> '<command>'
+```
+
+在 AI 项目内启动后台任务，任务属于独立 transient unit（`ai-bg.slice`），
+不再留在 `am cd` 的 `session-*.scope` 中。`user@<uid>.service` 的
+`/bin/false` 锁定与禁用 linger 保持不变。
+
+- unit 名 `am-bg-<ai_user>-<nonce>`，以 AI 用户身份、项目根为工作目录运行；
+- 输出落 journal：`journalctl -u <unit> -f`；
+- 任务结束后 unit 自动回收（`--collect`）。
+
+用于回放、研究脚本、`timed-issue` 等长任务，避免 `am cd` 会话因 scope
+内残留进程永久停在 `closing`。
 
 ---
 

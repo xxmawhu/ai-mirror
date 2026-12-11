@@ -3,10 +3,20 @@
 // logind 会话。systemd v255 的全局上限硬编码 8192（logind-core.c），打满后
 // 所有新登录不再获得会话（issue 3a6cfe88：2026-12-07 数小时产生 7647 个）。
 //
-// 为什么会泄漏：am 把 AI 用户的 user@<uid>.service 覆盖为 ExecStart=/bin/false
-// 并禁用 linger，logind 的 session scope 立即 abandoned；关闭时 systemd v255
-// 无法完成 stop job，会话永久停在 closing（实测 8192 个会话中 7988 个
-// closing，仅 58 个仍有 scope 单元）。
+// 为什么会泄漏：`ssh -tt` 的每个 pty 由 pam_systemd 注册为 logind 会话，会话
+// 进程位于 `session-<id>.scope`。会话关闭时 systemd v255 先
+// manager_abandon_scope()；`KillUserProcesses=no`（默认）不排 stop job。只要
+// scope 的 cgroup 内还有进程，logind 就把会话留在 closing，session_may_gc()
+// 因 scope 仍 active 恒返回 false，状态文件不可回收（logind-session.c
+// session_stop_scope() / session_may_gc()）。
+//
+// am 把 AI 用户的 user@<uid>.service 覆盖为 ExecStart=/bin/false 并禁用
+// linger： 这不会触发会话关闭（实测失败的用户服务与会话 active 并存
+// 2h+），但取消了 AI 用户用 systemd --user / systemd-run --user
+// 把长任务移出会话 cgroup 的唯一 手段；`setsid nohup` 只换 session id，cgroup
+// 不变，因此它是泄漏的放大器。 重启 logind 只丢弃会话状态文件记录，不动 scope
+// 与进程（实测 38 个 scope 的 会话记录已消失、进程仍活）；`am bg` 提供脱离会话
+// cgroup 的后台通道。
 //
 // DESIGN RATIONALE
 // 1. am 侧无法阻止每次交互 SSH 注册会话（ssh -tt 语义 + root.md 的 SSH-only
@@ -55,10 +65,14 @@ std::string session_limit_reason(unsigned session_count, unsigned soft_limit) {
   return "logind sessions " + std::to_string(session_count) + "/" +
          std::to_string(kLogindSessionHardLimit) + " reached am soft limit " +
          std::to_string(soft_limit) +
-         "; refusing to create another `am cd` SSH session. Stale sessions are "
-         "not reclaimed by am (systemd v255 keeps them in 'closing'); ask the "
-         "operator to restart systemd-logind "
-         "(server-manager: scripts/restart-logind-clear-stale-sessions.sh).";
+         "; refusing to create another `am cd` SSH session. Sessions stay in "
+         "'closing' while their session-*.scope still has processes; "
+         "restarting "
+         "systemd-logind only drops session records, not the pinned scopes or "
+         "processes (server-manager: "
+         "scripts/restart-logind-clear-stale-sessions.sh). Use `am bg "
+         "<project> "
+         "'<command>'` for long-running work so it leaves the session cgroup.";
 }
 
 } // namespace ai_mirror::core

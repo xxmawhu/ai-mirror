@@ -8,6 +8,11 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-11 (install.sh 迁移清理补全：删除旧 timer 时一并移除
+//               am-mount-watch.timer.d/service.d drop-in 目录，restart-systemd 与
+//               clean 路径同口径，避免残留 99-period-15min.conf 在重新启用时复活
+//               旧调度)
+//
 // Last updated: 2026-12-11 (新增 [mount].copy_files：主用户单文件（shell 入口/
 //               gitconfig）复制到 AI home 而非 bind，属主保留主用户 UID/GID、权限
 //               无写位（有执行位 0555，否则 0444），历史 bind 层先剥离再临时文件+

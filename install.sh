@@ -587,7 +587,10 @@ phase_install() {
 				sudo systemctl stop am-mount-watch.timer 2>/dev/null || true
 				sudo systemctl disable am-mount-watch.timer 2>/dev/null || true
 				sudo rm -f "$tmr_file"
-				_log_file "systemd: legacy am-mount-watch.timer stopped and removed"
+				# drop-in 目录（如 99-period-15min.conf）随 timer 一起删除，
+				# 否则残留配置会在任何重新启用 timer 时复活旧调度。
+				sudo rm -rf "${tmr_file}.d"
+				_log_file "systemd: legacy am-mount-watch.timer (+drop-ins) stopped and removed"
 			fi
 
 			# 2) 创建 service 单元文件（单一常驻进程，自带 5 分钟调度）
@@ -1287,12 +1290,13 @@ phase_restart_systemd() {
 	fi
 
 	# 旧版本 timer 可能残留（升级路径）：先停掉，避免与常驻进程并发巡检。
-	if sudo test -f /etc/systemd/system/am-mount-watch.timer; then
+	if sudo test -f /etc/systemd/system/am-mount-watch.timer || sudo test -d /etc/systemd/system/am-mount-watch.timer.d; then
 		sudo systemctl stop am-mount-watch.timer 2>/dev/null || true
 		sudo systemctl disable am-mount-watch.timer 2>/dev/null || true
 		sudo rm -f /etc/systemd/system/am-mount-watch.timer
+		sudo rm -rf /etc/systemd/system/am-mount-watch.timer.d
 		sudo systemctl daemon-reload 2>/dev/null || true
-		_log_file "systemd: legacy timer removed"
+		_log_file "systemd: legacy timer (+drop-ins) removed"
 	fi
 
 	if sudo systemctl restart am-mount-watch.service 2>/dev/null; then
@@ -1434,6 +1438,8 @@ phase_clean() {
 		sudo systemctl disable am-mount-watch.service 2>/dev/null || true
 		sudo rm -f /etc/systemd/system/am-mount-watch.service
 		sudo rm -f /etc/systemd/system/am-mount-watch.timer
+		sudo rm -rf /etc/systemd/system/am-mount-watch.timer.d
+		sudo rm -rf /etc/systemd/system/am-mount-watch.service.d
 		sudo rm -f /etc/logrotate.d/am-mount-watch
 		# [P004-1] 显式检查 daemon-reload 失败，不再用 || true 掩蔽
 		if sudo systemctl daemon-reload 2>/dev/null; then

@@ -20,11 +20,17 @@
 //   1 — one or more stale mounts were detected and cleaned
 //   2 — (reserved)
 //
-// Usage: am-mount-watch [--verbose] [--all] [--dry-run]
+// Usage: am-mount-watch [--daemon] [--verbose] [--all] [--dry-run]
+//   --daemon   resident mode: run one cycle immediately, then every 5 min in
+//              this same process (systemd runs it as Type=simple).  Without
+//              --daemon the binary performs exactly one cycle and exits.
 //   --verbose  per-path drift details
 //   --all      disable sharding (scan every AI user in one cycle)
 //   --dry-run  report planned repairs only; no mount/umount/ACL/group change
 //              (allowed for non-root, used for verification)
+//   --reset-breaker  clear the consecutive-failure breaker before running
+//   --force          ignore the host-overload gate for this cycle
+//   --restore-bind   roll the shared-ro view back to per-user bind mounts
 
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/config.hpp"
@@ -52,6 +58,7 @@
 #include <iostream>
 #include <limits>
 #include <pwd.h>
+#include <random>
 #include <sstream>
 #include <string_view>
 #include <string>
@@ -148,7 +155,10 @@ static void breaker_reset() {
 }
 
 /// 单实例锁。返回 false = 已有实例（可能卡在 D 状态）持锁，本轮跳过。
+/// 幂等：常驻进程只在首个周期建锁，后续周期复用同一 fd（避免每轮泄漏 fd）。
 static bool acquire_instance_lock() {
+  if (g_instance_lock_fd >= 0)
+    return true;
   std::error_code ec;
   fs::create_directories(fs::path(kInstanceLockPath).parent_path(), ec);
   g_instance_lock_fd =
@@ -161,6 +171,8 @@ static bool acquire_instance_lock() {
   }
   if (::flock(g_instance_lock_fd, LOCK_EX | LOCK_NB) != 0) {
     if (errno == EWOULDBLOCK) {
+      ::close(g_instance_lock_fd);
+      g_instance_lock_fd = -1;
       return false;
     }
     utils::get_logger()->warn("instance lock flock failed: {}",
@@ -879,51 +891,42 @@ static std::string enforce_fingerprint(const std::string &main_user, uid_t uid,
 }
 
 // ---------------------------------------------------------------------------
-// Main
+// Cycle / resident daemon
 // ---------------------------------------------------------------------------
 
-int main(int argc, char *argv[]) {
-  bool verbose = false;
-  bool reset_breaker = false;
-  bool force = false;
-  bool restore_bind = false;
-  for (int i = 1; i < argc; i++) {
-    std::string arg(argv[i]);
-    if (arg == "--verbose" || arg == "-v") {
-      verbose = true;
-    } else if (arg == "--dry-run") {
-      g_dry_run = true;
-    } else if (arg == "--reset-breaker") {
-      reset_breaker = true;
-    } else if (arg == "--force") {
-      force = true;
-    } else if (arg == "--restore-bind") {
-      restore_bind = true;
-    }
-  }
+// 常驻进程自身调度（2026-12-11 用户指令：只保留一个后台维护进程，不再用
+// timer + oneshot 两个 unit）。周期沿用原 OnCalendar=*:0/5 的 300s 与
+// RandomizedDelaySec=30 的多节点错峰；单轮预算链路不变：
+// 90s(分片) < 120s(看门狗) < 300s(周期)。
+static constexpr int kCyclePeriodSec = 300;
+static constexpr int kCycleJitterSec = 30;
 
-  // Logger: stderr → journal (systemd captures it).  The AI user cannot
-  // read journal directly; use 'journalctl -u am-mount-watch.service' as
-  // root/main user.  --verbose raises the level to debug so per-path drift
-  // details (logged at debug) are visible without keeping them at warn.
+/// 关闭分片（--all）。文件级开关：原实现每轮重扫 argv，常驻模式下改由
+/// main 解析一次。
+static bool g_sweep_all = false;
+
+static void print_usage(const char *argv0) {
+  std::cout << "Usage: " << argv0
+            << " [--daemon] [--verbose] [--all] [--dry-run] "
+               "[--reset-breaker] [--force] [--restore-bind]\n"
+            << "  (default)        run one maintenance cycle and exit\n"
+            << "  --daemon         resident mode: one cycle now, then every "
+            << kCyclePeriodSec << "s\n"
+            << "  --verbose        per-path drift details (debug level)\n"
+            << "  --all            scan every AI user in this cycle "
+               "(disable sharding)\n"
+            << "  --dry-run        report planned repairs only (non-root ok)\n"
+            << "  --reset-breaker  clear the failure breaker, then run\n"
+            << "  --force          ignore the host-overload gate this cycle\n"
+            << "  --restore-bind   roll the shared-ro view back to per-user "
+               "bind mounts\n";
+}
+
+/// 执行一轮巡检。返回进程语义退出码（0 正常/退让，2 非 root，3 预算超时）；
+/// 常驻模式忽略返回值，按周期继续下一轮。
+static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
   auto logger = utils::get_logger();
-  logger->set_level(verbose ? spdlog::level::debug : spdlog::level::info);
-
-  // Must be root for mount operations.  --dry-run only reads mountinfo and
-  // reports the planned actions, so it is allowed for any user (used for
-  // verification and regression without touching the kernel mount table).
-  if (geteuid() != 0 && !g_dry_run) {
-    logger->error("am-mount-watch requires root privileges");
-    return 2;
-  }
-  if (g_dry_run) {
-    logger->info("DRY RUN: no mount/umount/ACL/group change will be executed");
-  }
-
-  if (reset_breaker) {
-    breaker_reset();
-    logger->info("failure breaker reset by --reset-breaker");
-  }
+  g_repair_actions = 0;
 
   // 单实例 + 熔断 + 宿主压力门禁（2026-12-11 用户指令：先降载与限额，
   // 再修复；自愈不得以重启节点为默认手段）。三者都只做退让，不做修复：
@@ -1044,11 +1047,11 @@ int main(int argc, char *argv[]) {
   std::chrono::steady_clock::time_point shard_deadline{};
 
   // ---------------------------------------------------------------------
-  // 分片巡检（P0-5）：单轮耗时必须远小于 timer 周期
+  // 分片巡检（P0-5）：单轮耗时必须远小于巡检周期
   //
   // 全量一轮 = 每用户 (读状态 + 逐 target 比对 + 必要 mount/umount)。
-  // 595 个沙箱时一轮超过 5 min timer 与 TimeoutStartSec=10min，进程每轮被
-  // 杀在半路，游标不推进则永远覆盖不到全集（积压只增不减，98.7 实测）。
+  // 595 个沙箱时一轮超过 5 min 周期，进程会被杀在半路，游标不推进则永远
+  // 覆盖不到全集（积压只增不减，98.7 实测）。
   // 因此按固定分片推进并把游标持久化：每轮处理 shard 个用户，
   // (cursor + shard) % total 递增，保证有限轮次覆盖全集。
   // 判据是确定性事实（用户数、游标），不是活跃度阈值。
@@ -1060,11 +1063,7 @@ int main(int argc, char *argv[]) {
     // 全量周期 601 用户 ≈ 20 轮 × 5 min ≈ 100 min，仍满足巡检时效。
     constexpr std::size_t kDefaultShard = 30;
     shard_cursor_path = fs::path("/var/lib/ai-mirror/mount-watch.cursor");
-    const bool sweep_all =
-        std::find_if(argv + 1, argv + argc, [](const char *a) {
-          return std::string(a) == "--all";
-        }) != argv + argc;
-    if (sweep_all) {
+    if (g_sweep_all) {
       logger->info("Sharding disabled (--all): scanning {} users",
                    ai_users.size());
     } else if (ai_users.size() > kDefaultShard) {
@@ -1089,9 +1088,9 @@ int main(int argc, char *argv[]) {
       }
       logger->info("Sharding: users [{}, +{}) of {} ({} scheduled this cycle)",
                    shard_cursor, take, shard_total, shard.size());
-      // 时间预算必须小于 timer 周期与 TimeoutStartSec，否则进程仍会被杀在
-      // 半路、游标停在中间。90s(分片) < 120s(单轮预算看门狗) <
-      // 180s(TimeoutStartSec) < 300s(timer，见 install.sh)。
+      // 时间预算必须小于单轮预算与巡检周期，否则进程仍会被杀在半路、
+      // 游标停在中间。90s(分片) < 120s(单轮预算看门狗) < 300s(周期，
+      // 由常驻进程自身调度，见 run_daemon)。
       shard_deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(90);
       sharded = true;
@@ -2181,4 +2180,100 @@ int main(int argc, char *argv[]) {
   if (!g_dry_run)
     breaker_reset();
   return 0;
+}
+
+/// 计算到下一个 5 分钟节拍的等待秒数（含 0..30s 抖动，多节点错峰）。
+/// 判据是时钟与常量，不受单轮耗时影响。
+static long seconds_until_next_tick(std::mt19937 &rng) {
+  std::uniform_int_distribution<int> jitter(0, kCycleJitterSec);
+  const auto now = std::chrono::system_clock::now();
+  const auto now_s =
+      std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch())
+          .count();
+  const auto next =
+      (now_s / kCyclePeriodSec + 1) * kCyclePeriodSec + jitter(rng);
+  const auto wait_s = next - now_s;
+  return wait_s > 0 ? static_cast<long>(wait_s) : kCyclePeriodSec;
+}
+
+/// 常驻主循环：先跑一轮（安装/重启后立即自检，等价旧 install 的 immediate
+/// check），再按节拍等待。单轮超预算由看门狗 _exit(3)，交给 systemd
+/// Restart=on-failure 拉起；D 状态由 flock 挡住新实例。
+///
+/// 终止性：本循环是服务主循环，不设次数上限（次数上限会掩盖周期调度缺陷）。
+/// 每次迭代先完成整轮（含全部早退分支）再 sleep 正秒数，g_cycle_done 与
+/// 看门狗均按轮复位；进程终止由 systemd SIGTERM 默认动作完成（无信号捕获），
+/// 因此单轮内不存在无限等待点。
+static int run_daemon(bool verbose, bool force, bool restore_bind) {
+  auto logger = utils::get_logger();
+  logger->info("daemon mode: maintenance every {}s (jitter 0..{}s)",
+               kCyclePeriodSec, kCycleJitterSec);
+  std::mt19937 rng(std::random_device{}());
+  for (;;) {
+    const int rc = run_maintenance_cycle(verbose, force, restore_bind);
+    if (rc != 0)
+      logger->warn("daemon: cycle returned {}; continuing", rc);
+    const long wait_s = seconds_until_next_tick(rng);
+    logger->info("daemon: next maintenance cycle in {}s", wait_s);
+    std::this_thread::sleep_for(std::chrono::seconds(wait_s));
+  }
+  return 0;
+}
+
+int main(int argc, char *argv[]) {
+  bool verbose = false;
+  bool reset_breaker = false;
+  bool force = false;
+  bool restore_bind = false;
+  bool daemon_mode = false;
+  for (int i = 1; i < argc; i++) {
+    const std::string arg(argv[i]);
+    if (arg == "--daemon") {
+      daemon_mode = true;
+    } else if (arg == "--verbose" || arg == "-v") {
+      verbose = true;
+    } else if (arg == "--dry-run") {
+      g_dry_run = true;
+    } else if (arg == "--reset-breaker") {
+      reset_breaker = true;
+    } else if (arg == "--force") {
+      force = true;
+    } else if (arg == "--restore-bind") {
+      restore_bind = true;
+    } else if (arg == "--all") {
+      g_sweep_all = true;
+    } else if (arg == "--help" || arg == "-h") {
+      print_usage(argv[0]);
+      return 0;
+    } else {
+      std::cerr << "unknown argument: " << arg << "\n";
+      print_usage(argv[0]);
+      return 2;
+    }
+  }
+
+  // Logger: stderr → systemd append file.  --verbose raises the level to
+  // debug so per-path drift details are visible without keeping them at warn.
+  auto logger = utils::get_logger();
+  logger->set_level(verbose ? spdlog::level::debug : spdlog::level::info);
+
+  // Must be root for mount operations.  --dry-run only reads mountinfo and
+  // reports the planned actions, so it is allowed for any user (used for
+  // verification and regression without touching the kernel mount table).
+  if (geteuid() != 0 && !g_dry_run) {
+    logger->error("am-mount-watch requires root privileges");
+    return 2;
+  }
+  if (g_dry_run) {
+    logger->info("DRY RUN: no mount/umount/ACL/group change will be executed");
+  }
+
+  if (reset_breaker) {
+    breaker_reset();
+    logger->info("failure breaker reset by --reset-breaker");
+  }
+
+  if (daemon_mode)
+    return run_daemon(verbose, force, restore_bind);
+  return run_maintenance_cycle(verbose, force, restore_bind);
 }

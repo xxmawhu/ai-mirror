@@ -8,6 +8,13 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-11 (mount-watch 由 timer + oneshot 两个 systemd unit
+//               改为单一常驻 daemon（--daemon 进程内 5 分钟调度 + 0..30s 错峰
+//               抖动，无信号捕获，超预算看门狗 _exit(3) 交由 Restart=on-failure
+//               拉起）；单实例 flock 改幂等（常驻多轮不再泄漏 fd）；install.sh
+//               迁移时停用并删除旧 am-mount-watch.timer，部署范围自检改判
+//               Type=simple + ActiveState=active；部署文档与 sudo 命令清单同步)
+//
 // Last updated: 2026-12-11 (共享视图 ro 重挂失败即摘除 rw 残留
 //               （避免把 group 写权限经全局视图共享给实体）；挂载机制收敛：只读项改为共享只读视图
 //               /var/lib/ai-mirror/share 下每项 1 条全局 ro bind + AI home 内

@@ -580,24 +580,34 @@ phase_install() {
 				fi
 			fi
 
-			# 1) 创建 service 单元文件
+			# 1) 迁移：旧版本（<= 2026-12-11）是 timer + oneshot 两个 unit。
+			#    常驻 daemon 启动前必须停掉 timer，否则两套调度并发巡检。
+			local tmr_file="/etc/systemd/system/am-mount-watch.timer"
+			if sudo test -f "$tmr_file"; then
+				sudo systemctl stop am-mount-watch.timer 2>/dev/null || true
+				sudo systemctl disable am-mount-watch.timer 2>/dev/null || true
+				sudo rm -f "$tmr_file"
+				_log_file "systemd: legacy am-mount-watch.timer stopped and removed"
+			fi
+
+			# 2) 创建 service 单元文件（单一常驻进程，自带 5 分钟调度）
 			local svc_file="/etc/systemd/system/am-mount-watch.service"
 			sudo tee "$svc_file" >/dev/null <<UNIT_EOF
 [Unit]
-Description=am-mount-watch — AI mirror mount health checker & auto-repair
+Description=am-mount-watch — AI mirror mount health checker & auto-repair (resident daemon)
 Documentation=https://github.com/maxx/ai-mirror
 After=local-fs.target
 
 [Service]
-Type=oneshot
-ExecStart=${PREFIX}/bin/${MOUNT_WATCH_NAME}
-# Bound one cycle: a full pass over ~550 AI users must finish well inside the
-# timer period.  Without a bound, a stalled logind left the oneshot
-# 'activating' for hours (TimeoutStartUSec=infinity) while the 5-minute timer
-# kept queueing start jobs.
-# 180s < 300s(周期)：程序自身分片预算 90s、看门狗 120s，二者先于本项触发；
-# 本项只兜底程序内的不可中断等待。
-TimeoutStartSec=180s
+Type=simple
+ExecStart=${PREFIX}/bin/${MOUNT_WATCH_NAME} --daemon
+# 单一常驻进程：周期调度在进程内完成（300s + 0..30s 错峰抖动），不再由
+# timer 拉起 oneshot。单轮预算 90s(分片) < 120s(看门狗) < 300s(周期)，
+# 见 src/tools/mount_watch.cpp。超预算由看门狗 _exit(3)，Restart 拉起；
+# 正常停机 SIGTERM 即退出（无信号捕获）。SIGTERM 落在挂载变更中途时，
+# 最坏情况是一个 target 短暂未挂载，下一轮 5 分钟内修复。
+Restart=on-failure
+RestartSec=15s
 # 维护作业降载（2026-12-11 用户指令：先降载与限额，再修复）：
 # 以最低优先级运行，不与实盘/研究进程抢 CPU 与 IO。
 Nice=10
@@ -625,28 +635,6 @@ UNIT_EOF
 				ERROR_MSG="systemd service unit creation failed"
 			}
 
-			# 2) 创建 timer 单元文件
-			local tmr_file="/etc/systemd/system/am-mount-watch.timer"
-			sudo tee "$tmr_file" >/dev/null <<UNIT_EOF
-[Unit]
-Description=am-mount-watch timer (every 5 min)
-Requires=am-mount-watch.service
-
-[Timer]
-OnCalendar=*:0/5
-Persistent=true
-RandomizedDelaySec=30
-
-[Install]
-WantedBy=timers.target
-UNIT_EOF
-			# [log-review] warn:降级自error——systemd timer 单元写入失败是预期内异常（可能 sudo 超时或 systemd 不支持），不影响主程序安装
-			local tmr_rc=$?
-			[[ $tmr_rc -ne 0 ]] && {
-				warn "创建 am-mount-watch.timer 失败"
-				ERROR_MSG="systemd timer unit creation failed"
-			}
-
 			# 2b) 日志轮转：append 模式下 systemd 持有写 fd，用 copytruncate
 			# 原地截断，无需重启服务即可轮转。
 			local lr_file="/etc/logrotate.d/am-mount-watch"
@@ -671,8 +659,8 @@ LOGROTATE_EOF
 				_log_file "installed: ${lr_file}"
 			fi
 
-			# 3) 重载 daemon + 启用 timer + 启动 timer + 立即运行一次
-			if [[ $svc_rc -eq 0 && $tmr_rc -eq 0 ]]; then
+			# 3) 重载 daemon + 启用并（重）启动常驻 service
+			if [[ $svc_rc -eq 0 ]]; then
 				# [P004-1] 显式检查 daemon-reload 失败，不再用 || true 掩蔽
 				if sudo systemctl daemon-reload 2>/dev/null; then
 					_log_file "systemd: daemon-reload OK"
@@ -682,13 +670,17 @@ LOGROTATE_EOF
 					# --restart-systemd 触发 daemon-reload 生效
 					_log_file "systemd: daemon-reload failed (retry via install.sh or --restart-systemd)"
 				fi
-				sudo systemctl enable am-mount-watch.timer 2>/dev/null || true
-				sudo systemctl start am-mount-watch.timer 2>/dev/null || true
-				_log_file "systemd: timer enabled and started"
-				# 立即执行一次（oneshot，不等 5 分钟周期）
-				sudo systemctl start am-mount-watch.service 2>/dev/null || true
-				_log_file "systemd: immediate check triggered"
-				ok "am-mount-watch systemd 服务已安装并启动"
+				sudo systemctl enable am-mount-watch.service 2>/dev/null || true
+				# restart 覆盖首次安装、旧 oneshot 升级与二进制更新；常驻进程
+				# 启动即先跑一轮（等价旧的 immediate check）。
+				if sudo systemctl restart am-mount-watch.service 2>/dev/null; then
+					_log_file "systemd: resident service enabled and restarted"
+					ok "am-mount-watch 常驻服务已安装并启动（每 5 分钟巡检）"
+				else
+					# [log-review] warn:降级自error——重启失败可能是 systemd 环境问题，不影响主程序功能
+					warn "am-mount-watch 常驻服务启动失败，请检查: systemctl status am-mount-watch.service"
+					_log_file "systemd: resident service restart FAILED"
+				fi
 			else
 				# [log-review] warn:降级自error——systemd 单元文件写入失败后单元可能不完整，但不影响 ai-mirror 主程序功能
 				warn "am-mount-watch systemd 单元文件创建异常，请检查 systemd 状态"
@@ -996,7 +988,7 @@ SUDOERS
 		# 2) 终极裁决：实际执行只读 health（sudo -n 非交互，last-match 真实裁决）
 		local _po _pr
 		if [[ $EUID -eq 0 ]] && command -v runuser &>/dev/null && [[ "$(id -un)" != "$_vu" ]]; then
-			# root 部署上下文（post-merge/timer）→ runuser 切到目标用户探测
+			# root 部署上下文（post-merge）→ runuser 切到目标用户探测
 			_po=$(runuser -u "$_vu" -- sudo -n -u root "${PREFIX}/bin/${BIN_NAME}" health 2>&1)
 			_pr=$?
 		else
@@ -1116,25 +1108,19 @@ phase_summary() {
 		_log_file "smoke test FAIL: ${BIN_NAME} not found"
 	fi
 
-	# Show systemd service/timer status if am-mount-watch was installed
-	# NOTE: am-mount-watch.service is Type=oneshot — it runs and exits.
-	# "systemctl is-active" returns "inactive" when the service is not
-	# currently executing.  Use is-failed to check for crash; check the
-	# timer (a daemon) for running status in the normal sense.
+	# Show resident am-mount-watch service status if it was installed
 	if command -v systemctl &>/dev/null && [[ -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}" ]]; then
-		if systemctl is-failed --quiet "am-mount-watch.service" 2>/dev/null; then
-			# [log-review] warn:降级自error——service 曾执行失败，可能是配置或环境问题，不影响主程序
-			warn "systemd: am-mount-watch.service 曾执行失败 (systemctl is-failed)"
+		if systemctl is-active --quiet "am-mount-watch.service" 2>/dev/null; then
+			ok "systemd: am-mount-watch.service 运行中（常驻，每 5 分钟巡检）"
 		else
-			ok "systemd: am-mount-watch.service 上次执行正常"
+			# [log-review] warn:降级自error——服务未运行可能因系统无 systemd 或安装阶段配置失败，属于预期内场景，不影响主程序功能
+			warn "systemd: am-mount-watch.service 未运行"
 		fi
 		if systemctl is-active --quiet "am-mount-watch.timer" 2>/dev/null; then
-			ok "systemd: am-mount-watch.timer 运行中 (每 5 分钟)"
-		else
-			# [log-review] warn:降级自error——timer 未运行可能因系统无 systemd 或安装阶段配置失败，属于预期内场景，不影响主程序功能
-			warn "systemd: am-mount-watch.timer 未运行"
+			# [log-review] warn:降级自error——旧 timer 残留会造成重复巡检，需人工清理，不阻塞安装结论
+			warn "systemd: 旧 am-mount-watch.timer 仍在运行（与常驻进程重复巡检），请清理该单元"
 		fi
-		_log_file "systemd status: $(systemctl is-active am-mount-watch.service 2>/dev/null || echo unknown), timer: $(systemctl is-active am-mount-watch.timer 2>/dev/null || echo unknown)"
+		_log_file "systemd status: $(systemctl is-active am-mount-watch.service 2>/dev/null || echo unknown)"
 	fi
 
 	_log_file "Full log: ${INSTALL_LOG}"
@@ -1150,7 +1136,6 @@ phase_summary() {
 # 真正执行拉取的节点触发 post-merge；install.sh 只写执行节点的 /usr/local/bin、
 # /etc/systemd/system、/etc/logrotate.d。其余节点 worktree 已 up-to-date，不会 pull，
 # 产物永不更新。故部署范围 = 节点级：必须逐节点安装并逐节点自检。
-DEPLOY_SCOPE_TIMEOUT_OK_REGEX='^(10min|600s|600000000)$'
 DEPLOY_SCOPE_MAX_LOG_BYTES=1073741824
 
 # 从二进制 --version 抓 build stamp（configure 时写入的 git short hash）
@@ -1173,8 +1158,8 @@ deploy_scope_human_size() {
 
 # 只读采集本节点部署状态：打印 [deploy-scope] 行并设置 DEPLOY_SCOPE_RESULT
 deploy_scope_check() {
-	local node expect_build installed_build drift timeout_us logrotate_state
-	local log_bytes timer_state binary_mtime installed_dir
+	local node expect_build installed_build drift service_type service_state logrotate_state
+	local log_bytes binary_mtime installed_dir
 	local -a reasons=()
 
 	node=$(hostname 2>/dev/null || echo unknown)
@@ -1197,10 +1182,10 @@ deploy_scope_check() {
 		fi
 	fi
 
-	timeout_us=$(systemctl show am-mount-watch.service -p TimeoutStartUSec --value 2>/dev/null || true)
-	[[ -n "$timeout_us" ]] || timeout_us=unknown
-	timer_state=$(systemctl is-active am-mount-watch.timer 2>/dev/null || true)
-	[[ -n "$timer_state" ]] || timer_state=unknown
+	service_type=$(systemctl show am-mount-watch.service -p Type --value 2>/dev/null || true)
+	[[ -n "$service_type" ]] || service_type=unknown
+	service_state=$(systemctl is-active am-mount-watch.service 2>/dev/null || true)
+	[[ -n "$service_state" ]] || service_state=unknown
 
 	logrotate_state=missing
 	[[ -f /etc/logrotate.d/am-mount-watch ]] && logrotate_state=present
@@ -1211,7 +1196,8 @@ deploy_scope_check() {
 	[[ -f "${installed_dir}/${MOUNT_WATCH_NAME}" ]] || reasons+=(binary_missing)
 	[[ "$drift" == "yes" ]] && reasons+=(binary_drift)
 	[[ "$installed_build" == "$expect_build" ]] || reasons+=(build_stamp_mismatch)
-	[[ "$timeout_us" =~ $DEPLOY_SCOPE_TIMEOUT_OK_REGEX ]] || reasons+=(timeout_unbounded)
+	[[ "$service_type" == "simple" ]] || reasons+=(service_unit_stale)
+	[[ "$service_state" == "active" ]] || reasons+=(service_inactive)
 	[[ "$logrotate_state" == "present" ]] || reasons+=(logrotate_missing)
 	((log_bytes <= DEPLOY_SCOPE_MAX_LOG_BYTES)) || reasons+=(log_too_large)
 
@@ -1221,7 +1207,7 @@ deploy_scope_check() {
 	echo "[deploy-scope] node=${node}"
 	echo "[deploy-scope] expect_build=${expect_build} installed_build=${installed_build:-unknown} binary_drift=${drift}"
 	echo "[deploy-scope] binary=${installed_dir}/${MOUNT_WATCH_NAME} mtime=${binary_mtime}"
-	echo "[deploy-scope] timeout_start=${timeout_us} logrotate=${logrotate_state} mount_watch_log=$(deploy_scope_human_size "$log_bytes") timer=${timer_state}"
+	echo "[deploy-scope] type=${service_type} active=${service_state} logrotate=${logrotate_state} mount_watch_log=$(deploy_scope_human_size "$log_bytes")"
 	if [[ "$DEPLOY_SCOPE_RESULT" == "PASS" ]]; then
 		echo "[deploy-scope] result=PASS reasons=none"
 		return 0
@@ -1300,27 +1286,28 @@ phase_restart_systemd() {
 		_log_file "systemd: daemon-reload FAILED"
 	fi
 
-	sudo systemctl restart am-mount-watch.timer 2>/dev/null || true
-	_log_file "systemd: timer restarted"
-
-	# 立即执行一次（验证服务可用）
-	sudo systemctl start am-mount-watch.service 2>/dev/null || true
-	_log_file "systemd: immediate check triggered"
-
-	# 验证状态
-	# am-mount-watch.service is Type=oneshot — use is-failed instead of
-	# is-active (which returns "inactive" once the service finishes).
-	if systemctl is-failed --quiet "am-mount-watch.service" 2>/dev/null; then
-		# [log-review] warn:降级自error——service 执行失败，可能是配置或环境问题，不影响主程序
-		warn "am-mount-watch.service 启动失败，请手动检查: systemctl status am-mount-watch.service"
-	else
-		ok "am-mount-watch.service 启动成功"
+	# 旧版本 timer 可能残留（升级路径）：先停掉，避免与常驻进程并发巡检。
+	if sudo test -f /etc/systemd/system/am-mount-watch.timer; then
+		sudo systemctl stop am-mount-watch.timer 2>/dev/null || true
+		sudo systemctl disable am-mount-watch.timer 2>/dev/null || true
+		sudo rm -f /etc/systemd/system/am-mount-watch.timer
+		sudo systemctl daemon-reload 2>/dev/null || true
+		_log_file "systemd: legacy timer removed"
 	fi
-	if systemctl is-active --quiet "am-mount-watch.timer" 2>/dev/null; then
-		ok "am-mount-watch.timer 运行中 (每 5 分钟)"
+
+	if sudo systemctl restart am-mount-watch.service 2>/dev/null; then
+		ok "am-mount-watch 常驻服务已重启（每 5 分钟巡检）"
+		_log_file "systemd: resident service restarted"
 	else
-		# [log-review] warn:降级自error——timer 可能因环境问题无法启动，但不影响主程序
-		warn "am-mount-watch.timer 启动异常，请手动检查: systemctl status am-mount-watch.timer"
+		# [log-review] warn:降级自error——重启失败可能是 systemd/dbus 环境问题，不影响主程序
+		warn "am-mount-watch 服务重启失败，请检查: systemctl status am-mount-watch.service"
+	fi
+
+	if systemctl is-active --quiet "am-mount-watch.service" 2>/dev/null; then
+		ok "am-mount-watch.service 运行中（常驻）"
+	else
+		# [log-review] warn:降级自error——服务未运行可能因环境问题，不影响主程序
+		warn "am-mount-watch.service 未运行，请检查: systemctl status am-mount-watch.service"
 	fi
 }
 
@@ -1454,7 +1441,7 @@ phase_clean() {
 		else
 			_log_file "systemd: daemon-reload FAILED (after cleanup)"
 		fi
-		_log_file "systemd: service and timer stopped, disabled, removed"
+		_log_file "systemd: resident service stopped, disabled, removed (legacy timer too)"
 		sudo rm -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}"
 		log "  Removed am-mount-watch binary + systemd 服务"
 		ok "am-mount-watch systemd 服务已清理"
@@ -1512,7 +1499,7 @@ main() {
 		echo "  --deploy-only   Install from existing ${BUILD_DIR}/bin (no rebuild, sudo needed)"
 		echo "  --self-check    Read-only node deployment check (no sudo, FAIL exit=1)"
 		echo "  --clean         Remove all installed files (sudo needed)"
-		echo "  --restart-systemd  Restart am-mount-watch systemd service + timer"
+		echo "  --restart-systemd  Restart resident am-mount-watch service"
 		echo "  --help          Show this help"
 		;;
 	*)

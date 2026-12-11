@@ -6,6 +6,7 @@
 #include "ai_mirror/core/linger.hpp"
 #include "ai_mirror/core/path_key.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
+#include "ai_mirror/core/shared_home.hpp"
 #include "ai_mirror/core/ssh_manager.hpp"
 #include "ai_mirror/core/user_manager.hpp"
 #include "ai_mirror/daemon/health_check.hpp"
@@ -160,6 +161,26 @@ static bool chmod_copied_path_recursive(const fs::path &p) {
     }
   }
   return true;
+}
+
+// Read-only sources exposed through the shared view (issue 3c0ef406).
+// Only existing, resolvable, read-only config entries are included; writable
+// entries stay per-entity and are never shared.
+static std::vector<fs::path>
+shared_read_only_sources(const core::Config &config) {
+  std::vector<fs::path> out;
+  for (const auto &spec : config.mount_specs()) {
+    if (!spec.read_only)
+      continue;
+    auto source = core::PathResolver::resolve(spec.path.string());
+    if (!source)
+      continue;
+    std::error_code ec;
+    if (!fs::exists(*source, ec) || ec)
+      continue;
+    out.push_back(*source);
+  }
+  return out;
 }
 
 static int do_configure(CommandContext &ctx, const core::UserInfo &state,
@@ -667,13 +688,22 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   // Mount plan: read-only paths plus the explicit writable list.  The same
   // source can only be mounted once, so mount_specs() dedupes with writable
   // winning.
+  //
+  // 共享只读视图（issue 3c0ef406）：只读项不再每实体 bind，而是每项 1 条
+  // 全局 ro bind（share_root 下）+ 各 home 内符号链接。可写项（write_paths）
+  // 保持每实体 rw bind —— 写权限必须逐实体隔离，不能共享。
   struct MountPlan {
     fs::path source;
     fs::path target;
     bool read_only{true};
   };
   std::vector<MountPlan> mount_plans;
+  std::vector<MountPlan> shared_plans;
   std::map<std::string, std::size_t> plan_index; // target -> mount_plans index
+  std::set<std::string> shared_target_seen;
+  core::SharedHome shared_view(ctx.config.mount.shared_root,
+                               utils::get_home_dir(main_user));
+  int mount_failures = 0;
 
   std::set<std::string> configured_targets;
   for (const auto &spec : ctx.config.mount_specs()) {
@@ -687,6 +717,13 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
                                                           main_user, home_dir);
     const std::string target_key = target.string();
     configured_targets.insert(target_key);
+    if (spec.read_only && shared_view.enabled() &&
+        !shared_view.share_path_for(source).empty()) {
+      if (shared_target_seen.insert(target_key).second) {
+        shared_plans.push_back({source, target, true});
+      }
+      continue;
+    }
     auto it = plan_index.find(target_key);
     if (it != plan_index.end()) {
       // 两个配置路径经符号链接指向同一目标：只挂载一次，可写优先
@@ -720,7 +757,42 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
                               dup_cleaned, username);
   }
 
-  int mount_failures = 0;
+  // 共享只读视图迁移：确保全局 ro bind 存在，再把该实体 home 内的同名
+  // per-entity bind 逐层剥离并替换为符号链接。失败逐项跳过（fail-closed），
+  // 保留原挂载，下一轮 am update / mount-watch 重试。
+  for (const auto &plan : shared_plans) {
+    if (!utils::is_path_allowed(plan.source, main_user,
+                                ctx.config.user.allowed_bases)) {
+      continue;
+    }
+    core::SharedEntry entry{plan.source,
+                            shared_view.share_path_for(plan.source),
+                            plan.target, fs::path(home_dir)};
+    std::string err;
+    if (!shared_view.ensure_mount(entry, &err)) {
+      mount_failures++;
+      utils::get_logger()->warn("Shared view mount failed ({} -> {}): {}",
+                                entry.source.string(),
+                                entry.share_path.string(), err);
+      continue;
+    }
+    std::string action;
+    if (!shared_view.ensure_link(entry, state.uid, state.gid, &action, &err)) {
+      mount_failures++;
+      utils::get_logger()->warn("Shared view link failed ({}): {}",
+                                entry.link_path.string(), err);
+      continue;
+    }
+    if (action != "none") {
+      fixes++;
+      utils::get_logger()->info("Shared view {}: {} -> {}", action,
+                                entry.link_path.string(),
+                                entry.share_path.string());
+    }
+  }
+  // 迁移改变了内核挂载表：后续归属修复/陈旧清理必须看最新状态。
+  ctx.graft->invalidate_cache();
+
   for (const auto &plan : mount_plans) {
     const fs::path &source = plan.source;
     const fs::path &target = plan.target;
@@ -2731,6 +2803,57 @@ int cmd_health([[maybe_unused]] bool verbose) {
     }
   }
 
+  // Shared read-only view (issue 3c0ef406): each read-only config entry is a
+  // single global ro bind under shared_root, and every AI home carries a
+  // symlink to it. Health here = bind present + link resolves; per-entity
+  // bind mounts are no longer expected for these entries.
+  const core::SharedHome shared_view(ctx.config.mount.shared_root,
+                                     utils::get_home_dir(main_user));
+  if (shared_view.enabled()) {
+    const auto sources = shared_read_only_sources(ctx.config);
+    std::set<std::string> share_paths;
+    for (const auto &source : sources) {
+      const fs::path sp = shared_view.share_path_for(source);
+      if (sp.empty())
+        continue;
+      share_paths.insert(sp.string());
+      if (core::SharedHome::layer_count(sp) == 0) {
+        daemon::HealthStatus s;
+        s.mount_point = sp.string();
+        s.healthy = false;
+        s.stale = true;
+        s.detail = "shared view not mounted (run 'am update' or wait for "
+                   "am-mount-watch)";
+        statuses.push_back(s);
+      }
+    }
+    std::size_t link_ok = 0;
+    std::size_t link_bad = 0;
+    for (const auto &[home_dir, username] : user_home_to_name) {
+      for (const auto &entry : shared_view.plan(home_dir, sources)) {
+        std::error_code stat_ec;
+        const bool ok = core::SharedHome::is_shared_link(
+                            entry.link_path, ctx.config.mount.shared_root) &&
+                        fs::exists(entry.link_path, stat_ec) && !stat_ec;
+        if (ok) {
+          ++link_ok;
+          continue;
+        }
+        ++link_bad;
+        daemon::HealthStatus s;
+        s.mount_point = entry.link_path.string();
+        s.healthy = false;
+        s.stale = true;
+        s.detail = "shared view link missing (run 'am update <project>' for " +
+                   username + ")";
+        statuses.push_back(s);
+      }
+    }
+    std::cout << "[INFO] shared view: " << share_paths.size()
+              << " mount(s) expected, links ok=" << link_ok
+              << " missing=" << link_bad << std::endl;
+  }
+
   // [root.md §2.3] AM home permission check: warn if group write is PRESENT
   // AI user home MUST be 0755 (owner rwx, group/other r-x), NO g+w
   // Main user operates via SSH, not via shared group write permission
@@ -3146,6 +3269,13 @@ int cmd_config([[maybe_unused]] bool verbose) {
       continue;
     std::cout << "  - " << spec.path.string() << std::endl;
   }
+  // 共享只读视图根：read-only 项在此落 1 条全局 ro bind，各 home 内是
+  // 指向它的符号链接（空值 = 已禁用，退回每实体 bind）。
+  std::cout << "Shared read-only view root: "
+            << (config.mount.shared_root.empty()
+                    ? std::string("(disabled)")
+                    : config.mount.shared_root.string())
+            << std::endl;
 
   if (!config.ai_user.groups.empty()) {
     std::cout << "AI-user groups:" << std::endl;
@@ -3171,6 +3301,11 @@ int cmd_status([[maybe_unused]] bool verbose) {
   std::string main_user = utils::get_effective_username();
   std::string prefix = ctx.config.user.prefix;
   int unhealthy_count = 0;
+
+  // Shared read-only view (issue 3c0ef406): status is per-link, not per-mount.
+  const core::SharedHome shared_view(ctx.config.mount.shared_root,
+                                     utils::get_home_dir(main_user));
+  const auto shared_sources = shared_read_only_sources(ctx.config);
 
   for (const auto &u : users) {
     if (!is_ai_user_of(u, main_user, prefix))

@@ -8,6 +8,17 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-11 (挂载机制收敛：只读项改为共享只读视图
+//               /var/lib/ai-mirror/share 下每项 1 条全局 ro bind + AI home 内
+//               符号链接（issue 3c0ef406），挂载总量不随实体数增长；新增
+//               SharedHome 与 --restore-bind 回滚路径；am-mount-watch 增加
+//               单实例 flock、连续失败熔断（--reset-breaker 复位）、宿主过载
+//               准入（load/MemAvailable/PSI）、单轮预算看门狗、修复动作限额、
+//               /etc/passwd 本地快照替代 NSS 热路径查询；//deleted 源改为
+//               只剥离不重挂；exec_safe 管道读取带截止时间（挂死子进程不再
+//               拖死巡检）；.am_status 内容未变不写；systemd 单元
+//               TimeoutStartSec 180s + Nice/IO idle)
+//
 // Last updated: 2026-12-08 (mount-watch 修复源 inode 已 unlink 的 "//deleted" 陈旧 bind，
 //               auto-fix-all 清理失效/孤儿挂载；bind 幂等（不再叠层）、重复层清理、
 //               分片巡检 + 游标，收敛 6000 级挂载点；bind 源改按同设备 root="/" 基准重建，

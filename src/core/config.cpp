@@ -238,6 +238,20 @@ Config ConfigParser::load(const fs::path &config_path) {
 
     if (data.as_table().contains("mount")) {
       auto &mount = data["mount"];
+      if (mount.as_table().contains("shared_root")) {
+        try {
+          const auto raw = toml::get<std::string>(mount["shared_root"]);
+          // 空字符串 = 关闭共享视图（回滚到每实体 bind）；expand_path 对空
+          // 串会返回 home，必须单独判空。
+          config.mount.shared_root =
+              raw.empty() ? fs::path{} : expand_path(raw);
+        } catch (const std::exception &e) {
+          std::string field_err = std::string("mount.shared_root: ") + e.what();
+          config.load_error +=
+              (config.load_error.empty() ? "" : "; ") + field_err;
+          utils::get_logger()->warn("Config field error: {}", field_err);
+        }
+      }
       if (mount.as_table().contains("paths")) {
         try {
           auto paths = toml::get<std::vector<std::string>>(mount["paths"]);
@@ -512,6 +526,8 @@ bool ConfigParser::save(const Config &config, const fs::path &config_path) {
     oss << "    \"" << toml_escape(p.string()) << "\",\n";
   }
   oss << "]\n";
+  oss << "shared_root = \"" << toml_escape(config.mount.shared_root.string())
+      << "\"\n";
   if (config.mount.write_paths.empty()) {
     oss << "write_paths = []\n";
   } else {

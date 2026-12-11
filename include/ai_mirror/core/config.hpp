@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ai_mirror/core/shared_home.hpp"
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -29,6 +30,10 @@ struct Config {
   struct MountConfig {
     std::vector<fs::path> paths;       // 只读挂载列表
     std::vector<fs::path> write_paths; // 可读可写挂载列表
+    // 共享只读视图根目录：非空时，`paths` 的每一项只做 1 条全局 ro bind，
+    // 各 AI 用户 home 内用符号链接指向该视图（issue 3c0ef406）。
+    // 空字符串关闭共享视图，退回每实体 bind（回滚路径）。
+    fs::path shared_root{kDefaultShareRoot};
     // 配置文件中的原始字符串（未做 ~ 展开）。root 进程（systemd 下的
     // am-mount-watch）用 get_effective_home() 展开 "~" 会得到 /root，
     // 必须保留原文才能按「主用户 home」重新展开。

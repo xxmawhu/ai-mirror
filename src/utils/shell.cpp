@@ -2,12 +2,15 @@
 #include "ai_mirror/security/path_validator.hpp"
 #include "ai_mirror/utils/logger.hpp"
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <grp.h>
 #include <map>
+#include <poll.h>
 #include <pwd.h>
 #include <regex>
 #include <set>
@@ -39,21 +42,76 @@ static constexpr size_t PIPE_BUF_SIZE = 4096;
 // and a warning logged; the caller receives partial output rather than OOM.
 static constexpr size_t MAX_READ_SIZE = 10 * 1024 * 1024;
 
-static std::string read_fd(int fd) {
-  std::string result;
-  result.reserve(PIPE_BUF_SIZE);
+/// 同时读取 stdout/stderr 两条管道，带毫秒级截止时间。
+///
+/// 旧实现直接 read() 到 EOF 后才进入 waitpid 超时逻辑：子进程若卡在
+/// 文件系统调用（BeeGFS 上的 mount/setfacl）永不关管道，read 永久阻塞，
+/// 超时永远不生效。这里用 poll 同时等待两条管道，截止时间到了就返回，
+/// 由调用方杀子进程，单轮巡检不会被一个挂死的外部命令拖住。
+/// @param timeout_ms 负值 = 不限时
+static void drain_two_pipes(int out_fd, int err_fd, int timeout_ms,
+                            std::string *out, std::string *err,
+                            bool *timed_out) {
+  for (const int fd : {out_fd, err_fd}) {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0)
+      ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  }
+
+  struct pollfd fds[2] = {{out_fd, POLLIN, 0}, {err_fd, POLLIN, 0}};
+  bool open_fd[2] = {true, true};
+  bool warned[2] = {false, false};
+  std::string *dst[2] = {out, err};
+  const auto deadline = timeout_ms >= 0
+                            ? std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(timeout_ms)
+                            : std::chrono::steady_clock::time_point::max();
+
   std::array<char, PIPE_BUF_SIZE> buf{};
-  ssize_t n;
-  while ((n = ::read(fd, buf.data(), buf.size() - 1)) > 0) {
-    buf.data()[n] = '\0';
-    result += buf.data();
-    if (result.size() > MAX_READ_SIZE) {
-      get_logger()->warn("read_fd: output exceeded {} bytes, truncating",
-                         MAX_READ_SIZE);
+  while (open_fd[0] || open_fd[1]) {
+    int wait_ms = -1;
+    if (timeout_ms >= 0) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - std::chrono::steady_clock::now())
+                            .count();
+      if (left <= 0) {
+        *timed_out = true;
+        return;
+      }
+      wait_ms = static_cast<int>(left);
+    }
+    const int pr = ::poll(fds, 2, wait_ms);
+    if (pr < 0) {
+      if (errno == EINTR)
+        continue;
       break;
     }
+    if (pr == 0) {
+      *timed_out = true;
+      return;
+    }
+    for (int i = 0; i < 2; ++i) {
+      if (!open_fd[i] || (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0)
+        continue;
+      const ssize_t n = ::read(fds[i].fd, buf.data(), buf.size());
+      if (n > 0) {
+        if (dst[i]->size() <= MAX_READ_SIZE) {
+          dst[i]->append(buf.data(), static_cast<size_t>(n));
+        } else if (!warned[i]) {
+          warned[i] = true;
+          get_logger()->warn("drain_two_pipes: output exceeded {} bytes, "
+                             "truncating",
+                             MAX_READ_SIZE);
+        }
+      } else if (n == 0) {
+        open_fd[i] = false;
+        fds[i].fd = -1; // 已关闭：让 poll 忽略，避免 POLLNVAL 忙轮询
+      } else if (errno != EAGAIN && errno != EINTR) {
+        open_fd[i] = false;
+        fds[i].fd = -1;
+      }
+    }
   }
-  return result;
 }
 
 static std::string resolve_command(const std::string &cmd) {
@@ -143,65 +201,72 @@ static ShellResult do_fork_exec(const std::string &file, char *const argv[],
   ::close(stdout_pipe[1]);
   ::close(stderr_pipe[1]);
 
-  std::string stdout_out = read_fd(stdout_pipe[0]);
-  std::string stderr_out = read_fd(stderr_pipe[0]);
+  std::string stdout_out;
+  std::string stderr_out;
+  bool timed_out = false;
+  drain_two_pipes(stdout_pipe[0], stderr_pipe[0],
+                  timeout_sec > 0 ? timeout_sec * 1000 : -1, &stdout_out,
+                  &stderr_out, &timed_out);
 
   ::close(stdout_pipe[0]);
   ::close(stderr_pipe[0]);
 
-  // Wait with timeout
   int status = 0;
-  bool timed_out = false;
 
-  if (timeout_sec > 0) {
-    // Poll waitpid with WNOHANG + sleep loop
-    int elapsed = 0;
-    const int poll_ms = 200;
-    while (elapsed < timeout_sec * 1000) {
-      int ret = ::waitpid(pid, &status, WNOHANG);
-      if (ret > 0) {
-        // Child exited
-        break;
+  if (!timed_out) {
+    // Drain finished (both pipes EOF).  The child should be exiting now, but
+    // it may have closed its fds and kept running; never wait unbounded when
+    // the caller asked for a timeout.
+    if (timeout_sec <= 0) {
+      ::waitpid(pid, &status, 0);
+    } else {
+      const int poll_ms = 200;
+      int waited = 0;
+      while (waited < timeout_sec * 1000) {
+        const pid_t ret = ::waitpid(pid, &status, WNOHANG);
+        if (ret != 0)
+          break;
+        usleep(poll_ms * 1000);
+        waited += poll_ms;
       }
-      if (ret < 0) {
-        // Error
-        break;
-      }
-      // ret == 0: still running
-      usleep(poll_ms * 1000);
-      elapsed += poll_ms;
+      if (waited >= timeout_sec * 1000)
+        timed_out = true;
     }
+  }
 
-    if (elapsed >= timeout_sec * 1000) {
-      // Timeout: kill the child process.
-      // Uses exec_safe("kill", ...) instead of raw ::kill() to avoid
-      // <signal.h> dependency and comply with signal-handling prohibition.
-      // Process management (killing timed-out children) is not signal handling.
-      timed_out = true;
-      {
-        std::string pid_str = std::to_string(pid);
-        exec_safe("kill", {"kill", "-15", pid_str}); // graceful stop
-        usleep(100000);                              // 100ms grace period
-        // Force kill if still alive
-        if (::waitpid(pid, &status, WNOHANG) == 0) {
-          exec_safe("kill", {"kill", "-9", pid_str}); // force kill
-          ::waitpid(pid, &status, 0);
+  if (timed_out) {
+    // Timeout: kill the child process.  A child stuck in an uninterruptible
+    // filesystem syscall (BeeGFS) ignores SIGKILL; the bounded reap below
+    // ensures the caller is never blocked forever by it.
+    std::string pid_str = std::to_string(pid);
+    exec_safe("kill", {"kill", "-15", pid_str}); // graceful stop
+    usleep(100000);                              // 100ms grace period
+    if (::waitpid(pid, &status, WNOHANG) == 0) {
+      exec_safe("kill", {"kill", "-9", pid_str}); // force kill
+      bool reaped = false;
+      for (int i = 0; i < 50; ++i) { // 5s grace for the kernel to release it
+        const pid_t r = ::waitpid(pid, &status, WNOHANG);
+        if (r != 0) {
+          reaped = true;
+          break;
         }
+        usleep(100000);
       }
-
-      std::string cmd_str = file;
-      for (int i = 1; argv[i]; i++) {
-        cmd_str += " ";
-        cmd_str += argv[i];
+      if (!reaped) {
+        get_logger()->critical(
+            "exec_safe: child {} unkillable (D state), left to init", pid);
       }
-      stderr_out += "\n[TIMEOUT] command killed after " +
-                    std::to_string(timeout_sec) + "s: " + cmd_str;
-      get_logger()->error("exec_safe TIMEOUT after {}s: {}", timeout_sec,
-                          cmd_str);
     }
-  } else {
-    // No timeout: blocking wait
-    ::waitpid(pid, &status, 0);
+
+    std::string cmd_str = file;
+    for (int i = 1; argv[i]; i++) {
+      cmd_str += " ";
+      cmd_str += argv[i];
+    }
+    stderr_out += "\n[TIMEOUT] command killed after " +
+                  std::to_string(timeout_sec) + "s: " + cmd_str;
+    get_logger()->error("exec_safe TIMEOUT after {}s: {}", timeout_sec,
+                        cmd_str);
   }
 
   int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;

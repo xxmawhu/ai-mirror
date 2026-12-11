@@ -559,6 +559,14 @@ phase_install() {
 			sudo mkdir -p /var/log/ai-mirror
 			sudo chmod 0755 /var/log/ai-mirror
 
+			# 共享只读视图根（issue 3c0ef406）：只读配置项在此各落 1 条
+			# 全局 ro bind，AI home 内是指向它的符号链接，挂载总量不随实体
+			# 数增长。root:root 0755；mount_watch 缺目录也会自建，这里保证
+			# 首次部署即有且权限归一。
+			sudo mkdir -p "${DATA_DIR}/share"
+			sudo chown root:root "${DATA_DIR}/share"
+			sudo chmod 0755 "${DATA_DIR}/share"
+
 			# 存量超大日志一次性截断（阈值 1GB，防重复触发）。轮转由
 			# /etc/logrotate.d/am-mount-watch 负责，此处只处理历史累积文件。
 			local mw_log="/var/log/ai-mirror/mount-watch.log"
@@ -587,7 +595,13 @@ ExecStart=${PREFIX}/bin/${MOUNT_WATCH_NAME}
 # timer period.  Without a bound, a stalled logind left the oneshot
 # 'activating' for hours (TimeoutStartUSec=infinity) while the 5-minute timer
 # kept queueing start jobs.
-TimeoutStartSec=10min
+# 180s < 300s(周期)：程序自身分片预算 90s、看门狗 120s，二者先于本项触发；
+# 本项只兜底程序内的不可中断等待。
+TimeoutStartSec=180s
+# 维护作业降载（2026-12-11 用户指令：先降载与限额，再修复）：
+# 以最低优先级运行，不与实盘/研究进程抢 CPU 与 IO。
+Nice=10
+IOSchedulingClass=idle
 User=root
 Group=root
 StandardOutput=append:/var/log/ai-mirror/mount-watch.log

@@ -44,6 +44,7 @@ set(AI_MIRROR_SOURCES
     src/core/graft.cpp
     src/core/ssh_manager.cpp
     src/core/path_resolver.cpp
+    src/core/shared_home.cpp
     src/core/ai_user_hash.cpp
     src/core/ai_user_home.cpp
     src/core/ai_user_index.cpp
@@ -86,6 +87,7 @@ add_executable(am-mount-watch
     src/core/config.cpp
     src/core/graft.cpp
     src/core/path_resolver.cpp
+    src/core/shared_home.cpp
     src/core/user_manager.cpp
     src/core/ai_user_hash.cpp
     src/core/ai_user_home.cpp

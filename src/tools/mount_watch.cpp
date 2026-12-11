@@ -31,6 +31,7 @@
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/linger.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
+#include "ai_mirror/core/shared_home.hpp"
 #include "ai_mirror/core/user_manager.hpp"
 #include "ai_mirror/core/vfs_util.hpp"
 #include "ai_mirror/core/mountinfo.hpp"
@@ -39,6 +40,8 @@
 #include "ai_mirror/utils/shell.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -52,10 +55,12 @@
 #include <sstream>
 #include <string_view>
 #include <string>
+#include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -74,6 +79,265 @@ using namespace std::chrono_literals;
 /// 只读演练模式：只报告将要执行的动作，不触碰内核挂载表。
 /// 非 root 也可运行（系统巡检本身需要 root，dry-run 用于验收与回归）。
 static bool g_dry_run = false;
+
+// ---------------------------------------------------------------------------
+// 维护作业安全（2026-12-11 用户指令）：
+//   1) 并发上限：同一时刻只允许 1 个实例（flock）。D 状态进程无法被信号
+//      杀死，systemd 超时后再次触发会叠加新实例；锁文件由内核持有，卡住的
+//      实例不放锁，新实例直接退出，避免同一故障点反复叠加。
+//   2) 失败熔断：连续 kBreakerThreshold 轮异常后写熔断标记，后续轮次只
+//      记录不执行任何挂载动作，需人工 `--reset-breaker` 复位。
+//   3) 单轮预算：超过 kCycleBudgetSec 由看门狗线程记失败并退出，防止
+//      非 D 状态的死循环长期占用。
+//   4) 修复动作上限：每轮最多 kMaxRepairActionsPerCycle 次挂载变更，
+//      超出部分推迟到下一轮（先降载，再修复）。
+// 禁止以重启节点作为默认恢复手段：熔断只停止自愈，不改系统状态。
+// ---------------------------------------------------------------------------
+static constexpr int kCycleBudgetSec = 120;
+static constexpr int kBreakerThreshold = 3;
+static constexpr int kBreakerCooldownSec = 1800;
+static constexpr int kMaxRepairActionsPerCycle = 20;
+static constexpr const char *kBreakerPath =
+    "/var/lib/ai-mirror/mount-watch.breaker";
+static constexpr const char *kInstanceLockPath =
+    "/var/lib/ai-mirror/mount-watch.lock";
+
+// 宿主过载门禁（2026-12-11 用户指令：先降载与限额，再修复）。
+// 这些是维护作业的准入条件，不是数据纠正阈值：命中时本轮不做任何挂载
+// 变更并立即退出，只记录原因；不据此修改任何数据或挂载状态。
+static constexpr double kMaxLoadPerCpu = 2.0;
+static constexpr double kMinMemAvailablePct = 5.0;
+static constexpr double kMaxMemFullAvg10 = 10.0;
+
+static std::atomic<bool> g_cycle_done{false};
+static int g_instance_lock_fd = -1;
+/// 本轮已执行的挂载变更数（umount + bind 各计 1），受限额约束。
+static int g_repair_actions = 0;
+
+/// 连续异常轮数（0 = 正常）。
+static int breaker_read() {
+  std::ifstream in(kBreakerPath);
+  int n = 0;
+  in >> n;
+  return n > 0 ? n : 0;
+}
+
+/// 原子写熔断计数；失败只记日志（不阻断巡检，也不掩盖）。
+static void breaker_write(int n) {
+  std::error_code ec;
+  fs::create_directories(fs::path(kBreakerPath).parent_path(), ec);
+  const std::string tmp = std::string(kBreakerPath) + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out) {
+      utils::get_logger()->warn("breaker: cannot write {}", kBreakerPath);
+      return;
+    }
+    out << n << "\n";
+  }
+  fs::rename(tmp, kBreakerPath, ec);
+  if (ec)
+    utils::get_logger()->warn("breaker: rename {} failed: {}", kBreakerPath,
+                              ec.message());
+}
+
+/// 正常完成一轮：清零并删除熔断计数。
+static void breaker_reset() {
+  std::error_code ec;
+  fs::remove(kBreakerPath, ec);
+}
+
+/// 单实例锁。返回 false = 已有实例（可能卡在 D 状态）持锁，本轮跳过。
+static bool acquire_instance_lock() {
+  std::error_code ec;
+  fs::create_directories(fs::path(kInstanceLockPath).parent_path(), ec);
+  g_instance_lock_fd =
+      ::open(kInstanceLockPath, O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
+  if (g_instance_lock_fd < 0) {
+    // 锁不可用不阻断巡检：宁可无锁运行，也不静默停摆。
+    utils::get_logger()->warn("instance lock unavailable ({}): {}",
+                              kInstanceLockPath, std::strerror(errno));
+    return true;
+  }
+  if (::flock(g_instance_lock_fd, LOCK_EX | LOCK_NB) != 0) {
+    if (errno == EWOULDBLOCK) {
+      return false;
+    }
+    utils::get_logger()->warn("instance lock flock failed: {}",
+                              std::strerror(errno));
+  }
+  return true;
+}
+
+/// 看门狗：超过单轮预算即记一次失败并退出进程。
+/// D 状态无法被信号中断的场景由 flock 兜底（新实例不再叠加）。
+static void start_cycle_watchdog() {
+  std::thread([]() {
+    const int ticks = kCycleBudgetSec * 10;
+    for (int i = 0; i < ticks; ++i) {
+      if (g_cycle_done.load()) {
+        return;
+      }
+      std::this_thread::sleep_for(100ms);
+    }
+    utils::get_logger()->critical(
+        "cycle exceeded {}s budget; aborting (failure breaker +1)",
+        kCycleBudgetSec);
+    breaker_write(breaker_read() + 1);
+    ::_exit(3);
+  }).detach();
+}
+
+// ---------------------------------------------------------------------------
+// 本机 passwd 快照（直接解析 /etc/passwd）
+//
+// getpwent()/getpwnam() 走 NSS；本机 nsswitch 的 passwd 含 systemd 后端，
+// 每次查询都可能经 D-Bus 落到 systemd-userdbd。宿主 logind/D-Bus 降级时
+// 这类查询会把巡检卡在不可控的等待上（本机日志已有 hostnamed/timedated
+// Result=timeout 同期记录）。AI/主用户都由 useradd 创建、必然在
+// /etc/passwd 中，直接读本机小文件即可，毫秒级且不依赖任何守护进程。
+// ---------------------------------------------------------------------------
+struct LocalUser {
+  std::string name;
+  uid_t uid{0};
+  gid_t gid{0};
+  std::string home;
+};
+
+static std::vector<LocalUser> g_passwd_users;
+static std::unordered_map<std::string, const LocalUser *> g_passwd_by_name;
+static std::unordered_map<uid_t, std::string> g_passwd_name_by_uid;
+
+static void load_local_passwd() {
+  g_passwd_users.clear();
+  g_passwd_by_name.clear();
+  g_passwd_name_by_uid.clear();
+
+  auto parse_id = [](std::string_view s, unsigned long *out) {
+    if (s.empty())
+      return false;
+    unsigned long value = 0;
+    for (const char c : s) {
+      if (c < '0' || c > '9')
+        return false;
+      value = value * 10 + static_cast<unsigned long>(c - '0');
+    }
+    *out = value;
+    return true;
+  };
+
+  std::ifstream in("/etc/passwd");
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#')
+      continue;
+    std::array<std::string_view, 7> f{};
+    std::size_t start = 0;
+    std::size_t count = 0;
+    for (; count < f.size(); ++count) {
+      const auto pos = line.find(':', start);
+      if (pos == std::string::npos) {
+        f[count] = std::string_view(line).substr(start);
+        ++count;
+        break;
+      }
+      f[count] = std::string_view(line).substr(start, pos - start);
+      start = pos + 1;
+    }
+    if (count < 6)
+      continue;
+    unsigned long uid = 0;
+    unsigned long gid = 0;
+    if (!parse_id(f[2], &uid) || !parse_id(f[3], &gid))
+      continue;
+    LocalUser u;
+    u.name.assign(f[0]);
+    u.uid = static_cast<uid_t>(uid);
+    u.gid = static_cast<gid_t>(gid);
+    u.home.assign(f[5]);
+    g_passwd_users.push_back(std::move(u));
+  }
+
+  // 指针在容器定长后建立，避免 push_back 重分配导致悬空。
+  for (const auto &u : g_passwd_users) {
+    g_passwd_by_name.emplace(u.name, &u);
+    g_passwd_name_by_uid.emplace(u.uid, u.name);
+  }
+}
+
+/// 本机用户的 home；不在 /etc/passwd 返回空（调用方按缺失处理，不回退 NSS）。
+static std::string local_home(const std::string &name) {
+  const auto it = g_passwd_by_name.find(name);
+  return it == g_passwd_by_name.end() ? std::string{} : it->second->home;
+}
+
+static uid_t local_uid(const std::string &name) {
+  const auto it = g_passwd_by_name.find(name);
+  return it == g_passwd_by_name.end() ? 0 : it->second->uid;
+}
+
+static gid_t local_gid(const std::string &name) {
+  const auto it = g_passwd_by_name.find(name);
+  return it == g_passwd_by_name.end() ? 0 : it->second->gid;
+}
+
+/// 宿主过载判定：命中即本轮只降载、不修复。
+/// @param reason 非空时写入命中原因（用于日志）
+static bool host_overloaded(std::string *reason) {
+  std::ifstream loadavg("/proc/loadavg");
+  double load1 = 0.0;
+  if (!(loadavg >> load1))
+    return false;
+  const long nproc = ::sysconf(_SC_NPROCESSORS_ONLN);
+  if (nproc > 0 && load1 > kMaxLoadPerCpu * static_cast<double>(nproc)) {
+    *reason = "load1=" + std::to_string(load1) + " > " +
+              std::to_string(kMaxLoadPerCpu) + "x" + std::to_string(nproc) +
+              "cpu";
+    return true;
+  }
+
+  std::ifstream meminfo("/proc/meminfo");
+  std::string key;
+  unsigned long value = 0;
+  unsigned long mem_total = 0;
+  unsigned long mem_available = 0;
+  while (meminfo >> key >> value) {
+    if (key == "MemTotal:")
+      mem_total = value;
+    else if (key == "MemAvailable:")
+      mem_available = value;
+    std::string unit;
+    std::getline(meminfo, unit);
+    if (mem_total != 0 && mem_available != 0)
+      break;
+  }
+  if (mem_total > 0 &&
+      mem_available * 100 <
+          static_cast<unsigned long>(kMinMemAvailablePct) * mem_total) {
+    *reason = "MemAvailable=" + std::to_string(mem_available / 1024) + "MB < " +
+              std::to_string(kMinMemAvailablePct) + "% of " +
+              std::to_string(mem_total / 1024) + "MB";
+    return true;
+  }
+
+  std::ifstream psi("/proc/pressure/memory");
+  std::string psi_line;
+  while (std::getline(psi, psi_line)) {
+    if (psi_line.rfind("full", 0) != 0)
+      continue;
+    const auto pos = psi_line.find("avg10=");
+    if (pos == std::string::npos)
+      break;
+    const double full10 = std::strtod(psi_line.c_str() + pos + 6, nullptr);
+    if (full10 >= kMaxMemFullAvg10) {
+      *reason = "memory PSI full avg10=" + std::to_string(full10) +
+                "% >= " + std::to_string(kMaxMemFullAvg10) + "%";
+      return true;
+    }
+    break;
+  }
+  return false;
+}
 
 /// 单轮 /proc/self/mountinfo 快照。
 ///
@@ -171,6 +435,11 @@ private:
 
 static CanonCache g_canon_cache;
 
+/// 进程级配置缓存：同一份 .ai-mirror.toml 一轮内被多个用户复用（主用户配置
+/// 被所有用户引用，项目配置也常重复）。避免每用户重复解析 TOML 与重复输出
+/// key 探测日志。迁移与一致性检查共用同一份缓存。
+static std::unordered_map<std::string, core::Config> g_config_cache;
+
 /// Refresh .am_status after a repair.  No-op in dry-run mode (writing state
 /// is a side effect; dry-run must leave the system untouched).
 static bool persist_state(const std::string &username, const fs::path &home_dir,
@@ -191,6 +460,12 @@ static bool do_umount(const fs::path &target) {
     logger->info("[dry-run] umount -l {}", target.string());
     return true;
   }
+  if (g_repair_actions >= kMaxRepairActionsPerCycle) {
+    logger->debug("repair budget {}/{} reached, defer umount {}",
+                  g_repair_actions, kMaxRepairActionsPerCycle, target.string());
+    return false;
+  }
+  ++g_repair_actions;
   std::string err;
   if (core::lazy_umount(target.string(), &err)) {
     g_mountinfo.invalidate();
@@ -267,6 +542,13 @@ static bool do_bind_mount(const fs::path &source, const fs::path &target,
                  target.string(), read_only ? " (ro)" : " (rw)");
     return true;
   }
+  if (g_repair_actions >= kMaxRepairActionsPerCycle) {
+    logger->debug("repair budget {}/{} reached, defer bind {} -> {}",
+                  g_repair_actions, kMaxRepairActionsPerCycle, source.string(),
+                  target.string());
+    return false;
+  }
+  ++g_repair_actions;
 
   // Ensure target file exists — lazy umount may have freed the mount point
   // dentry on distributed filesystems (BeeGFS), causing mount --bind to fail
@@ -362,7 +644,7 @@ static std::unordered_map<std::string, bool>
 configured_targets(const core::Config &cfg, const std::string &main_user,
                    const fs::path &ai_home) {
   std::unordered_map<std::string, bool> out;
-  const std::string main_home = utils::get_home_dir(main_user);
+  const std::string main_home = local_home(main_user);
   if (main_home.empty() || ai_home.empty())
     return out;
 
@@ -412,6 +694,85 @@ configured_targets(const core::Config &cfg, const std::string &main_user,
   for (const auto &raw : cfg.mount.raw_write_paths)
     add(raw, false);
   return out;
+}
+
+/// 共享只读视图的单用户迁移计划（issue 3c0ef406）。
+///
+/// 只取 `[mount].paths`（只读项）：同源出现在 `write_paths` 时按可写处理，
+/// 不共享。源无法映射到主用户 home 之下时跳过（保留每实体 bind）。
+struct SharedPlanItem {
+  core::SharedEntry entry;
+  std::string target_key;
+};
+
+static std::vector<SharedPlanItem>
+shared_plan_for_user(const core::Config &cfg, const std::string &main_user,
+                     const fs::path &ai_home) {
+  std::vector<SharedPlanItem> out;
+  if (cfg.mount.raw_paths.empty() || ai_home.empty())
+    return out;
+  const std::string main_home = local_home(main_user);
+  if (main_home.empty())
+    return out;
+  core::SharedHome view(cfg.mount.shared_root, main_home);
+  if (!view.enabled())
+    return out;
+
+  auto expand = [&](const std::string &raw) -> fs::path {
+    if (raw == "~")
+      return fs::path(main_home);
+    if (raw.rfind("~/", 0) == 0)
+      return fs::path(main_home) / raw.substr(2);
+    return fs::path(raw);
+  };
+  std::unordered_set<std::string> writable;
+  for (const auto &raw : cfg.mount.raw_write_paths) {
+    const std::string &canon =
+        g_canon_cache.get(main_home + "\n" + raw, expand(raw));
+    if (!canon.empty())
+      writable.insert(canon);
+  }
+  std::unordered_set<std::string> seen;
+  for (const auto &raw : cfg.mount.raw_paths) {
+    const std::string &canon =
+        g_canon_cache.get(main_home + "\n" + raw, expand(raw));
+    if (canon.empty() || writable.count(canon) != 0)
+      continue;
+    if (!seen.insert(canon).second)
+      continue;
+    const fs::path source(canon);
+    const fs::path sp = view.share_path_for(source);
+    if (sp.empty())
+      continue;
+    SharedPlanItem item;
+    item.entry.source = source;
+    item.entry.share_path = sp;
+    item.entry.link_path =
+        ai_home / fs::path(canon).lexically_relative(main_home);
+    item.entry.home = ai_home;
+    item.target_key = item.entry.link_path.string();
+    out.push_back(std::move(item));
+  }
+  return out;
+}
+
+/// 共享视图是否已就绪：本路径恰好 1 层、只读、且源未解链。
+/// 用本轮 mountinfo 快照判定（不重读 /proc），避免每用户重复整表解析。
+static bool shared_mount_ready(const fs::path &share_path) {
+  int layers = 0;
+  bool ro = true;
+  std::string key = share_path.string();
+  for (const auto &e : g_mountinfo.get()) {
+    if (e.target != key)
+      continue;
+    ++layers;
+    if (!core::has_mount_option(e.options, "ro"))
+      ro = false;
+    std::string root = e.root;
+    if (core::strip_deleted_bind_marker(root))
+      return false;
+  }
+  return layers == 1 && ro;
 }
 
 /// Check if a path has a readable .am_status file.
@@ -523,12 +884,21 @@ static std::string enforce_fingerprint(const std::string &main_user, uid_t uid,
 
 int main(int argc, char *argv[]) {
   bool verbose = false;
+  bool reset_breaker = false;
+  bool force = false;
+  bool restore_bind = false;
   for (int i = 1; i < argc; i++) {
     std::string arg(argv[i]);
     if (arg == "--verbose" || arg == "-v") {
       verbose = true;
     } else if (arg == "--dry-run") {
       g_dry_run = true;
+    } else if (arg == "--reset-breaker") {
+      reset_breaker = true;
+    } else if (arg == "--force") {
+      force = true;
+    } else if (arg == "--restore-bind") {
+      restore_bind = true;
     }
   }
 
@@ -549,6 +919,56 @@ int main(int argc, char *argv[]) {
   if (g_dry_run) {
     logger->info("DRY RUN: no mount/umount/ACL/group change will be executed");
   }
+
+  if (reset_breaker) {
+    breaker_reset();
+    logger->info("failure breaker reset by --reset-breaker");
+  }
+
+  // 单实例 + 熔断 + 宿主压力门禁（2026-12-11 用户指令：先降载与限额，
+  // 再修复；自愈不得以重启节点为默认手段）。三者都只做退让，不做修复：
+  // 命中即直接 return 0，本轮不产生任何挂载/状态变更。
+  if (!g_dry_run) {
+    if (!acquire_instance_lock()) {
+      logger->warn("another am-mount-watch holds {} (likely stuck in D "
+                   "state); skipping this cycle",
+                   kInstanceLockPath);
+      return 0;
+    }
+    const int failures = breaker_read();
+    if (failures >= kBreakerThreshold) {
+      std::error_code bec;
+      const auto last = fs::last_write_time(kBreakerPath, bec);
+      long cooldown_left = static_cast<long>(kBreakerCooldownSec);
+      if (!bec) {
+        const auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                             fs::file_time_type::clock::now() - last)
+                             .count();
+        cooldown_left = static_cast<long>(kBreakerCooldownSec) - age;
+      }
+      if (cooldown_left > 0) {
+        logger->error("failure breaker open: {} consecutive failed cycle(s), "
+                      "cooldown {}s remaining; skipping (use --reset-breaker "
+                      "to force)",
+                      failures, cooldown_left);
+        return 0;
+      }
+      logger->warn("failure breaker cooldown elapsed after {} failure(s); "
+                   "resuming cycle",
+                   failures);
+      breaker_reset();
+    }
+    std::string overload_reason;
+    if (!force && host_overloaded(&overload_reason)) {
+      logger->warn("host overloaded ({}); skipping repair this cycle to "
+                   "avoid adding load",
+                   overload_reason);
+      return 0;
+    }
+  }
+  g_cycle_done = false;
+  if (!g_dry_run)
+    start_cycle_watchdog();
 
   logger->info("am-mount-watch starting");
 
@@ -582,55 +1002,34 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  // Discover AI users by scanning /etc/passwd for users with .am_status.
+  // Discover AI users from the local /etc/passwd snapshot (no NSS/D-Bus).
   // Any user with a readable $HOME/.am_status is treated as an AI user.
   // This replaces the old naming-convention + prefix approach.
   std::vector<std::pair<std::string, fs::path>> ai_users; // username, home_dir
-  int total_passwd_entries = 0;
   int status_file_found = 0;
   {
-    setpwent();
-    while (auto *pw = getpwent()) {
-      total_passwd_entries++;
-      std::string home(pw->pw_dir);
-      if (home.empty() || home == "/" || home == "/root")
+    load_local_passwd();
+    for (const auto &u : g_passwd_users) {
+      if (u.home.empty() || u.home == "/" || u.home == "/root")
         continue;
       // Check for .am_status (NFS-safe: uses error_code)
-      if (has_status_file(home)) {
-        ai_users.emplace_back(std::string(pw->pw_name), fs::path(home));
+      if (has_status_file(u.home)) {
+        ai_users.emplace_back(u.name, fs::path(u.home));
         status_file_found++;
         if (status_file_found <= 3) {
-          logger->debug("  found AI user: {} (home: {})", pw->pw_name, home);
+          logger->debug("  found AI user: {} (home: {})", u.name, u.home);
         }
       }
     }
-    endpwent();
   }
   logger->info("passwd scan: {} entries, {} with .am_status",
-               total_passwd_entries, status_file_found);
-
-  // Fix ownership of .am_status files that are still owned by AI users
-  // (legacy from old write_state_file that chowned to AI user).
-  // All .am_status must be root:root (0644) per security policy.
-  if (!g_dry_run) {
-    int fixed = 0;
-    for (const auto &[uname, hdir] : ai_users) {
-      fs::path sp = hdir / ".am_status";
-      struct stat st;
-      if (::stat(sp.c_str(), &st) == 0 && st.st_uid != 0) {
-        if (::chown(sp.c_str(), 0, 0) == 0) {
-          fixed++;
-        }
-      }
-    }
-    if (fixed > 0) {
-      logger->info("Fixed ownership of {} .am_status file(s) to root:root",
-                   fixed);
-    }
-  }
+               g_passwd_users.size(), status_file_found);
 
   if (ai_users.empty()) {
     logger->info("No AI users found (no .am_status files found)");
+    g_cycle_done = true;
+    if (!g_dry_run)
+      breaker_reset();
     return 0;
   }
   logger->info("Found {} AI user(s) via .am_status", ai_users.size());
@@ -691,9 +1090,10 @@ int main(int argc, char *argv[]) {
       logger->info("Sharding: users [{}, +{}) of {} ({} scheduled this cycle)",
                    shard_cursor, take, shard_total, shard.size());
       // 时间预算必须小于 timer 周期与 TimeoutStartSec，否则进程仍会被杀在
-      // 半路、游标停在中间。240s < 300s(timer) < 600s(TimeoutStartSec)。
+      // 半路、游标停在中间。90s(分片) < 120s(单轮预算看门狗) <
+      // 180s(TimeoutStartSec) < 300s(timer，见 install.sh)。
       shard_deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(240);
+          std::chrono::steady_clock::now() + std::chrono::seconds(90);
       sharded = true;
       ai_users = std::move(shard);
     }
@@ -710,10 +1110,11 @@ int main(int argc, char *argv[]) {
     std::size_t drift_missing{0};
     std::size_t drift_mode_changed{0};
     // P0 清理计数（plan/20261208_mount-overload.md）
-    int repaired{0};      ///< mounts remounted from an authoritative source
-    int dup_collapsed{0}; ///< stacked targets collapsed to a single layer
-    int pruned{0};        ///< config-external home-root mounts removed
-    int unrecoverable{0}; ///< stale mounts dropped for lack of any source
+    int repaired{0};        ///< mounts remounted from an authoritative source
+    int dup_collapsed{0};   ///< stacked targets collapsed to a single layer
+    int pruned{0};          ///< config-external home-root mounts removed
+    int unrecoverable{0};   ///< stale mounts dropped for lack of any source
+    int shared_migrated{0}; ///< per-entity mounts replaced by shared-view links
   } stats;
   const auto cycle_start = std::chrono::steady_clock::now();
 
@@ -768,8 +1169,9 @@ int main(int argc, char *argv[]) {
           const unsigned long uid = std::strtoul(name.c_str(), &end, 10);
           if (errno == 0 && end != nullptr && *end == '\0' &&
               uid <= std::numeric_limits<uid_t>::max()) {
-            if (struct passwd *pw = getpwuid(static_cast<uid_t>(uid)))
-              name = pw->pw_name;
+            const auto uit = g_passwd_name_by_uid.find(static_cast<uid_t>(uid));
+            if (uit != g_passwd_name_by_uid.end())
+              name = uit->second;
           }
         }
         tmp_acl_ready.insert(std::move(name));
@@ -816,6 +1218,19 @@ int main(int argc, char *argv[]) {
       logger->info("Checking user: {} (home: {})", username, home_dir.string());
     }
 
+    // .am_status 属主归一化（root:root 0644，安全策略）。旧版在扫描前对全部
+    // 601 个文件逐个 stat/chown，BeeGFS 上等于数百次元数据往返；改为只对
+    // 本轮分片用户做，代价降到每轮 ≤ shard 次 stat。
+    if (!g_dry_run) {
+      const fs::path sp = home_dir / ".am_status";
+      struct stat st{};
+      if (::stat(sp.c_str(), &st) == 0 && st.st_uid != 0 &&
+          ::chown(sp.c_str(), 0, 0) == 0) {
+        logger->info("  user {}: normalized .am_status ownership to root",
+                     username);
+      }
+    }
+
     // Read full state from .am_status (includes main_user, project_path,
     // mounts)
     auto user_info = core::UserManager::read_state(home_dir);
@@ -834,8 +1249,7 @@ int main(int argc, char *argv[]) {
     static std::vector<std::string> user_group_config;
     if (!main_user.empty() && main_user != cached_main_user) {
       user_group_config = config.ai_user.groups; // system config baseline
-      fs::path user_cfg =
-          fs::path(utils::get_home_dir(main_user)) / ".ai-mirror.toml";
+      fs::path user_cfg = fs::path(local_home(main_user)) / ".ai-mirror.toml";
       std::error_code ec;
       if (fs::exists(user_cfg, ec)) {
         // ConfigParser::load 内部已捕获 TOML 解析异常并置 loaded=false，
@@ -865,8 +1279,8 @@ int main(int argc, char *argv[]) {
       uid_t enforce_uid = 0;
       if (user_info)
         enforce_uid = user_info->uid;
-      else if (struct passwd *pw = getpwnam(username.c_str()))
-        enforce_uid = pw->pw_uid;
+      else
+        enforce_uid = local_uid(username);
       const std::string enforce_fp =
           enforce_fingerprint(main_user, enforce_uid, user_group_config);
       const auto ledger_it = enforce_ledger.find(username);
@@ -935,14 +1349,12 @@ int main(int argc, char *argv[]) {
       //
       // Using SIGKILL instead of systemctl stop avoids TimeoutStopSec=120s.
       {
-        // Resolve UID: prefer from .am_status, fall back to /etc/passwd
+        // Resolve UID: prefer from .am_status, fall back to local passwd
         uid_t uid = 0;
         if (user_info) {
           uid = user_info->uid;
         } else {
-          struct passwd *pw = getpwnam(username.c_str());
-          if (pw)
-            uid = pw->pw_uid;
+          uid = local_uid(username);
         }
 
         // ── MAIN USER PROTECTION (hard rule) ──────────────────────────────
@@ -956,9 +1368,7 @@ int main(int argc, char *argv[]) {
         bool is_main_user = false;
         uid_t main_uid = 0;
         if (!main_user.empty()) {
-          struct passwd *mpw = getpwnam(main_user.c_str());
-          if (mpw)
-            main_uid = mpw->pw_uid;
+          main_uid = local_uid(main_user);
           is_main_user = (username == main_user) ||
                          (main_uid != 0 && uid != 0 && uid == main_uid);
         }
@@ -1095,6 +1505,152 @@ int main(int argc, char *argv[]) {
       }
     }
 
+    // ================================================================
+    // Shared read-only view migration (issue 3c0ef406)
+    // ================================================================
+    // 只读配置项不再每实体 bind：share_root 下每项 1 条全局 ro bind，
+    // AI home 内一个符号链接。遗留 per-entity bind 层先剥离再建链；
+    // 非空实体会被改名备份，绝不静默丢数据。任一项失败即保留原挂载，
+    // 下一轮重试（fail-closed）。
+    std::unordered_set<std::string> shared_link_targets;
+    fs::path shared_root_used;
+    bool shared_changed = false;
+    if (!main_user.empty() && !g_dry_run && !restore_bind) {
+      const std::string shared_main_home = local_home(main_user);
+      uid_t link_uid = user_info ? user_info->uid : 0;
+      gid_t link_gid = user_info ? user_info->gid : 0;
+      if (!user_info) {
+        link_uid = local_uid(username);
+        link_gid = local_gid(username);
+      }
+      if (shared_main_home.empty()) {
+        // 无法定位主用户 home：不退化为猜测，保持每实体 bind。
+        logger->debug("  user {}: main home unresolved, skip shared view",
+                      username);
+      } else {
+        auto merge_shared = [&](const fs::path &cfg_path) {
+          std::error_code cec;
+          if (cfg_path.empty() || !fs::exists(cfg_path, cec))
+            return;
+          const std::string key = cfg_path.string();
+          auto cit = g_config_cache.find(key);
+          if (cit == g_config_cache.end())
+            cit =
+                g_config_cache.emplace(key, core::ConfigParser::load(cfg_path))
+                    .first;
+          const core::Config &ucfg = cit->second;
+          if (!ucfg.loaded || ucfg.mount.raw_paths.empty())
+            return;
+          core::SharedHome view(ucfg.mount.shared_root, shared_main_home);
+          if (!view.enabled())
+            return;
+          shared_root_used = ucfg.mount.shared_root;
+          for (const auto &item :
+               shared_plan_for_user(ucfg, main_user, home_dir)) {
+            shared_link_targets.insert(item.target_key);
+            if (!shared_mount_ready(item.entry.share_path)) {
+              std::string err;
+              if (!view.ensure_mount(item.entry, &err)) {
+                logger->warn("  user {}: shared view mount failed ({}): {}",
+                             username, item.entry.share_path.string(), err);
+                continue;
+              }
+              g_mountinfo.invalidate();
+            }
+            std::string action;
+            std::string err;
+            if (!view.ensure_link(item.entry, link_uid, link_gid, &action,
+                                  &err)) {
+              logger->warn("  user {}: shared view link failed ({}): {}",
+                           username, item.entry.link_path.string(), err);
+              continue;
+            }
+            if (action != "none") {
+              shared_changed = true;
+              stats.shared_migrated++;
+              logger->info("  user {}: shared view {}: {} -> {}", username,
+                           action, item.entry.link_path.string(),
+                           item.entry.share_path.string());
+            }
+          }
+        };
+        merge_shared((user_info && !user_info->project_path.empty()
+                          ? fs::path(user_info->project_path)
+                          : home_dir) /
+                     ".ai-mirror.toml");
+        merge_shared(fs::path(shared_main_home) / ".ai-mirror.toml");
+      }
+      if (shared_changed) {
+        // 内核挂载表已变：后续归属判定与 .am_status 重建必须看最新状态。
+        g_mountinfo.invalidate();
+        persist_state(username, home_dir, prefix);
+      }
+      if (!shared_link_targets.empty()) {
+        // 已迁移目标现在是链接，若仍留在期望列表，Layer 1b 会判
+        // “kernel 缺挂载”并重建 per-entity bind，抵消迁移。
+        expected_mounts.erase(
+            std::remove_if(expected_mounts.begin(), expected_mounts.end(),
+                           [&](const core::MountInfo &m) {
+                             return shared_link_targets.count(m.target) != 0 &&
+                                    core::SharedHome::is_shared_link(
+                                        m.target, shared_root_used);
+                           }),
+            expected_mounts.end());
+      }
+    }
+    // --restore-bind: 显式回滚路径（迁移的单向保险）。把共享视图链接换回
+    // 每实体 ro bind；只在带该参数时执行，正常巡检绝不触发。
+    if (restore_bind && !g_dry_run && !main_user.empty()) {
+      const std::string restore_main_home = local_home(main_user);
+      auto restore_from = [&](const fs::path &cfg_path) {
+        std::error_code cec;
+        if (cfg_path.empty() || !fs::exists(cfg_path, cec))
+          return;
+        const std::string key = cfg_path.string();
+        auto cit = g_config_cache.find(key);
+        if (cit == g_config_cache.end())
+          cit = g_config_cache.emplace(key, core::ConfigParser::load(cfg_path))
+                    .first;
+        const core::Config &ucfg = cit->second;
+        if (!ucfg.loaded || ucfg.mount.raw_paths.empty())
+          return;
+        core::SharedHome view(ucfg.mount.shared_root, restore_main_home);
+        if (!view.enabled())
+          return;
+        for (const auto &item :
+             shared_plan_for_user(ucfg, main_user, home_dir)) {
+          if (!core::SharedHome::is_shared_link(item.entry.link_path,
+                                                ucfg.mount.shared_root))
+            continue;
+          if (!core::SharedHome::remove_shared_link(item.entry.link_path,
+                                                    ucfg.mount.shared_root)) {
+            logger->warn("  user {}: restore-bind: cannot remove link {}",
+                         username, item.entry.link_path.string());
+            continue;
+          }
+          std::error_code dec;
+          fs::create_directories(item.entry.link_path, dec);
+          if (do_bind_mount(item.entry.source, item.entry.link_path, true)) {
+            logger->info("  user {}: restored per-entity bind {}", username,
+                         item.entry.link_path.string());
+            stats.repaired++;
+            shared_changed = true;
+          } else {
+            logger->warn("  user {}: restore-bind failed for {}", username,
+                         item.entry.link_path.string());
+          }
+        }
+      };
+      restore_from((user_info && !user_info->project_path.empty()
+                        ? fs::path(user_info->project_path)
+                        : home_dir) /
+                   ".ai-mirror.toml");
+      restore_from(fs::path(restore_main_home) / ".ai-mirror.toml");
+      if (shared_changed) {
+        g_mountinfo.invalidate();
+        persist_state(username, home_dir, prefix);
+      }
+    }
     // [补充机制] Legacy AI user: .am_status exists but no mounts field yet.
     // Read actual mounts from /proc/mounts, stat sources, and write back.
     if (expected_mounts.empty()) {
@@ -1169,7 +1725,7 @@ int main(int argc, char *argv[]) {
     //   3) the source recorded in .am_status (may predate the mountinfo fix and
     //      contain a bogus "/home/..." prefix)
     const std::string main_home =
-        main_user.empty() ? std::string{} : utils::get_home_dir(main_user);
+        main_user.empty() ? std::string{} : local_home(main_user);
     auto layout_source = [&](const std::string &target) -> fs::path {
       if (main_home.empty())
         return {};
@@ -1287,27 +1843,24 @@ int main(int argc, char *argv[]) {
       // ================================================================
       // When the source is replaced atomically (tmp+mv) or deleted, the
       // kernel keeps the mount on the old inode and marks the mountinfo root
-      // field with "//deleted".  The target may still stat() successfully, so
-      // the liveness layers below would miss it.  Remount from the recovered
-      // source when it exists; otherwise unmount the unreachable mount.
+      // field with "//deleted".  重挂会立刻再指向一个已替换的临时 inode，
+      // 每轮重复 repair（日志 94 次卡死全部停在此路径的 .am_status 写）。
+      // 因此这里不再重挂：只剥离 + 如实报告，残留层留给重启回收。
       if (deleted_source_targets.count(mi.target)) {
-        if (!repair("stale source (unlinked inode)")) {
-          const bool detached = do_umount(target);
-          int dead_after = 0;
-          const int left = count_layers(mi.target, &dead_after);
-          if (detached && left == 0) {
-            logger->info("  unmounted unrecoverable stale mount: {}",
-                         mi.target);
-            stats.unrecoverable++;
-            persist_state(username, home_dir, prefix);
-          } else if (left > 0) {
-            // [log-review] warn:降级自error——陈旧层只能靠重启回收，不阻断
-            // 整轮巡检；如实记录，不谎报已卸载（umount2 对不可达层返回
-            // EINVAL，会被 lazy_umount 当作已卸载）。
-            logger->warn("  stale mount not removable (layers={}, deleted={}): "
-                         "{}",
-                         left, dead_after, mi.target);
-          }
+        const bool detached = do_umount(target);
+        int dead_after = 0;
+        const int left = count_layers(mi.target, &dead_after);
+        if (detached && left == 0) {
+          logger->info("  unmounted stale mount (unlinked source): {}",
+                       mi.target);
+          stats.unrecoverable++;
+        } else if (left > 0) {
+          // [log-review] warn:降级自error——陈旧层只能靠重启回收，不阻断
+          // 整轮巡检；如实记录，不谎报已卸载（umount2 对不可达层返回
+          // EINVAL，会被 lazy_umount 当作已卸载）。
+          logger->warn("  stale mount not removable (layers={}, deleted={}): "
+                       "{}",
+                       left, dead_after, mi.target);
         }
         continue;
       }
@@ -1422,7 +1975,8 @@ int main(int argc, char *argv[]) {
     // 同一份 .ai-mirror.toml 一轮内被多个用户复用（主用户配置被所有用户
     // 引用，项目配置也常重复）。进程级缓存避免每用户重复解析 TOML 并重复
     // 输出 key 探测日志。
-    static std::unordered_map<std::string, core::Config> config_cache;
+    static std::unordered_map<std::string, core::Config> &config_cache =
+        g_config_cache;
     auto merge_config = [&](const fs::path &path) {
       std::error_code cec;
       if (path.empty() || !fs::exists(path, cec))
@@ -1449,11 +2003,20 @@ int main(int argc, char *argv[]) {
                         ? fs::path(user_info->project_path)
                         : home_dir) /
                    ".ai-mirror.toml");
-      merge_config(fs::path(utils::get_home_dir(main_user)) /
-                   ".ai-mirror.toml");
+      merge_config(fs::path(local_home(main_user)) / ".ai-mirror.toml");
     }
 
     if (have_config && !configured.empty()) {
+      // 共享视图目标已是链接而非挂载：它们由全局 ro bind + 链接满足，
+      // 不再参与每实体挂载漂移统计（否则每轮误报 missing）。
+      if (!shared_root_used.empty()) {
+        for (auto it = configured.begin(); it != configured.end();) {
+          if (core::SharedHome::is_shared_link(it->first, shared_root_used))
+            it = configured.erase(it);
+          else
+            ++it;
+        }
+      }
       std::unordered_map<std::string, bool> state_modes;
       for (const auto &m : expected_mounts)
         state_modes[m.target] = m.read_only;
@@ -1606,12 +2169,16 @@ int main(int argc, char *argv[]) {
                                .count();
   logger->info("am-mount-watch finished{}: "
                "users={} of {} repaired={} dup_collapsed={} pruned={} "
-               "unrecoverable={} linger_disable_calls={} linger_disabled={} "
-               "elapsed={:.1f}s",
+               "unrecoverable={} shared_migrated={} linger_disable_calls={} "
+               "linger_disabled={} elapsed={:.1f}s",
                g_dry_run ? " (DRY RUN, nothing changed)" : "",
                sharded ? shard_processed : ai_users.size(),
                sharded ? shard_total : ai_users.size(), stats.repaired,
                stats.dup_collapsed, stats.pruned, stats.unrecoverable,
-               stats.linger_disable_calls, stats.linger_disabled, elapsed_s);
+               stats.shared_migrated, stats.linger_disable_calls,
+               stats.linger_disabled, elapsed_s);
+  g_cycle_done = true;
+  if (!g_dry_run)
+    breaker_reset();
   return 0;
 }

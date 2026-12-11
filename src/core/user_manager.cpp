@@ -1413,9 +1413,33 @@ bool UserManager::update_state_mounts(const std::string &username,
     }
     mounts.push_back(std::move(mi));
   }
+
+  // 4. 内容未变则不写：.am_status 在 BeeGFS 上，每次 rewrite 都是网络往返。
+  // 健康轮次本不应产生写操作；日志显示修复后的状态写正是卡死点。
+  auto mount_equal = [](const MountInfo &a, const MountInfo &b) {
+    return a.source == b.source && a.target == b.target &&
+           a.fstype == b.fstype && a.read_only == b.read_only &&
+           a.source_stat.ino == b.source_stat.ino &&
+           a.source_stat.dev == b.source_stat.dev &&
+           a.source_stat.size == b.source_stat.size &&
+           a.source_stat.mtime == b.source_stat.mtime;
+  };
+  const auto by_target = [](const MountInfo &a, const MountInfo &b) {
+    return a.target < b.target;
+  };
+  std::sort(mounts.begin(), mounts.end(), by_target);
+  std::sort(info_opt->mounts.begin(), info_opt->mounts.end(), by_target);
+  if (mounts.size() == info_opt->mounts.size() &&
+      std::equal(mounts.begin(), mounts.end(), info_opt->mounts.begin(),
+                 mount_equal)) {
+    utils::get_logger()->debug(
+        "update_state_mounts: {} mount(s) unchanged for {}, skip write",
+        mounts.size(), username);
+    return true;
+  }
   info_opt->mounts = std::move(mounts);
 
-  // 4. Rewrite state file with updated mounts
+  // 5. Rewrite state file with updated mounts
   if (!write_state_file(home_dir, *info_opt, info_opt->main_user)) {
     utils::get_logger()->error(
         "update_state_mounts: failed to write .am_status for {}", username);

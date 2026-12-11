@@ -88,6 +88,7 @@ target_link_options(ai-mirror-bin PRIVATE
 add_executable(am-mount-watch
     src/tools/mount_watch.cpp
     src/core/config.cpp
+    src/core/deploy_stamp.cpp
     src/core/graft.cpp
     src/core/lockdown_dropin.cpp
     src/core/path_resolver.cpp

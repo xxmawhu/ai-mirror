@@ -16,6 +16,15 @@
 //               悬空 UID 删、他人文件不删、符号链接不删、dry-run 不删
 //               （issue 75e4ccc9）)
 //
+// Last updated: 2026-12-11 (多节点部署收敛（issue 1268fc31）：install.sh 构建后
+//               写共享 build-release/.build-stamp、安装后原子写
+//               /var/lib/ai-mirror/deployed.<hostname>；am-mount-watch 每轮比对
+//               两侧 build stamp，drift 时用固定名 transient unit 执行
+//               install.sh --deploy-only（独立 cgroup，避免重启本服务时被杀），
+//               新增 core/deploy_stamp 纯函数与 test_deploy_stamp，新增
+//               --no-deploy-converge 开关；不新增 timer、不跨节点 SSH、
+//               不让三节点各自 git pull)
+//
 // Last updated: 2026-12-11 (删除 `am bg` 子命令并冻结该通道：用户裁决新增 bg
 //               属严重违规；移除 cmd_bg / core/bg_unit / test_bg_unit / wrapper
 //               needs_sudo 条目与 docs/completion；user@<uid>.service 的

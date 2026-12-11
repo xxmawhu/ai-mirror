@@ -35,6 +35,7 @@
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/core/copy_file.hpp"
+#include "ai_mirror/core/deploy_stamp.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/linger.hpp"
 #include "ai_mirror/core/lockdown_dropin.hpp"
@@ -108,6 +109,23 @@ static constexpr int kBreakerCooldownSec = 1800;
 static constexpr int kMaxRepairActionsPerCycle = 20;
 static constexpr const char *kBreakerPath =
     "/var/lib/ai-mirror/mount-watch.breaker";
+
+// ---------------------------------------------------------------------------
+// 多节点部署收敛（issue 1268fc31）：
+//   install.sh 只安装执行它的节点；repo-keeper 的 scan lease 跨节点互斥，
+//   其余节点共享 worktree 已是最新、永远不再 pull → 永远不安装新产物。
+//   本巡检每轮比较「共享构建戳」（build-release/.build-stamp）与「本机安装戳」
+//   （/var/lib/ai-mirror/deployed.<hostname>），drift 时用固定名的 transient
+//   unit 执行 install.sh --deploy-only。固定名天然互斥，--collect 结束后回收；
+//   部署过程会重启本服务，必须放在独立 cgroup，不能在本进程内直接执行。
+//   两侧任一缺失即跳过（fail-closed，不基于缺失数据触发部署）。
+// ---------------------------------------------------------------------------
+static constexpr const char *kDeployDataDir = "/var/lib/ai-mirror";
+static constexpr const char *kDeployUnit = "ai-mirror-deploy-converge";
+static constexpr const char *kDeployLog =
+    "/var/log/ai-mirror/deploy-converge.log";
+static bool g_no_deploy_converge = false;
+static bool g_daemon_mode = false;
 static constexpr const char *kInstanceLockPath =
     "/var/lib/ai-mirror/mount-watch.lock";
 
@@ -952,21 +970,140 @@ static constexpr int kCycleJitterSec = 30;
 /// main 解析一次。
 static bool g_sweep_all = false;
 
+/// 读取 key=value 戳文件；文件不存在或不可读返回 false（调用方按缺数据跳过）。
+static bool read_stamp_file(const fs::path &path, core::StampFields *fields) {
+  std::ifstream in(path);
+  if (!in)
+    return false;
+  std::stringstream buffer;
+  buffer << in.rdbuf();
+  *fields = core::parse_stamp(buffer.str());
+  return true;
+}
+
+/// 每轮巡检收尾执行一次部署收敛检查（issue 1268fc31）。
+///
+/// 判定链：本机安装戳存在 → 取其 build/build_dir/release_dir → 读共享构建戳 →
+/// 两侧 build 不同才 drift。任一环节缺数据即 debug 跳过，不猜测、不触发。
+/// 触发失败只记录，下一轮自动重试（不引入次数上限）。
+static void check_deploy_convergence() {
+  auto logger = utils::get_logger();
+  if (g_no_deploy_converge) {
+    logger->debug("deploy converge: disabled by --no-deploy-converge");
+    return;
+  }
+
+  std::array<char, 256> host_buf{};
+  if (::gethostname(host_buf.data(), host_buf.size() - 1) != 0) {
+    logger->warn("deploy converge: gethostname failed: {}",
+                 std::strerror(errno));
+    return;
+  }
+  const std::string hostname(host_buf.data());
+  const auto stamp_path = core::deploy_stamp_path(kDeployDataDir, hostname);
+  if (!stamp_path) {
+    logger->warn("deploy converge: unusable hostname '{}'", hostname);
+    return;
+  }
+
+  core::StampFields installed;
+  if (!read_stamp_file(*stamp_path, &installed)) {
+    // 首次上线本特性的节点还没有安装戳：无法判定已装版本，跳过等下次安装。
+    logger->debug("deploy converge: no installed stamp {} (bootstrap, skip)",
+                  stamp_path->string());
+    return;
+  }
+  const auto installed_build = installed.find("build");
+  const auto build_dir = installed.find("build_dir");
+  const auto release_dir = installed.find("release_dir");
+  if (installed_build == installed.end() || build_dir == installed.end() ||
+      release_dir == installed.end() || installed_build->second.empty() ||
+      build_dir->second.empty() || release_dir->second.empty()) {
+    logger->warn("deploy converge: incomplete installed stamp {}",
+                 stamp_path->string());
+    return;
+  }
+
+  const fs::path build_stamp_path =
+      fs::path(build_dir->second) / ".build-stamp";
+  core::StampFields artifact;
+  if (!read_stamp_file(build_stamp_path, &artifact)) {
+    logger->debug("deploy converge: no build stamp {} (shared build not ready)",
+                  build_stamp_path.string());
+    return;
+  }
+  const auto expected_build = artifact.find("build");
+  if (expected_build == artifact.end() || expected_build->second.empty()) {
+    logger->warn("deploy converge: build stamp {} has no build field",
+                 build_stamp_path.string());
+    return;
+  }
+
+  if (!core::deploy_drift(expected_build->second, installed_build->second)) {
+    logger->debug("deploy converge: up to date build={}",
+                  installed_build->second);
+    return;
+  }
+  logger->info("deploy converge: drift=yes expected={} installed={}",
+               expected_build->second, installed_build->second);
+
+  if (g_dry_run) {
+    logger->info("deploy converge: would trigger install.sh --deploy-only in "
+                 "{}",
+                 release_dir->second);
+    return;
+  }
+  if (!g_daemon_mode) {
+    // 一次性运行只做只读报告：部署会重启本服务，单次调用链不等它完成。
+    logger->info("deploy converge: single-shot run, not triggering");
+    return;
+  }
+
+  std::string error;
+  const auto argv = core::build_deploy_converge_argv(
+      release_dir->second, kDeployUnit, kDeployLog, &error);
+  if (argv.empty()) {
+    logger->warn("deploy converge: cannot build systemd-run argv: {}", error);
+    return;
+  }
+  const auto result = utils::exec_safe("systemd-run", argv, 60);
+  if (result.timed_out) {
+    logger->warn("deploy converge: systemd-run timed out");
+    return;
+  }
+  if (result.exit_code != 0) {
+    if (result.stderr_output.find("already exists") != std::string::npos) {
+      // 固定 unit 名互斥：上一轮触发的部署仍在执行，属正常节流。
+      logger->info("deploy converge: previous deployment still running, skip");
+    } else {
+      logger->warn("deploy converge: systemd-run failed (exit {}): {}",
+                   result.exit_code, result.stderr_output);
+    }
+    return;
+  }
+  logger->info("deploy converge: triggered install.sh --deploy-only in unit {}",
+               kDeployUnit);
+}
+
 static void print_usage(const char *argv0) {
-  std::cout << "Usage: " << argv0
-            << " [--daemon] [--verbose] [--all] [--dry-run] "
-               "[--reset-breaker] [--force] [--restore-bind]\n"
-            << "  (default)        run one maintenance cycle and exit\n"
-            << "  --daemon         resident mode: one cycle now, then every "
-            << kCyclePeriodSec << "s\n"
-            << "  --verbose        per-path drift details (debug level)\n"
-            << "  --all            scan every AI user in this cycle "
-               "(disable sharding)\n"
-            << "  --dry-run        report planned repairs only (non-root ok)\n"
-            << "  --reset-breaker  clear the failure breaker, then run\n"
-            << "  --force          ignore the host-overload gate this cycle\n"
-            << "  --restore-bind   roll the shared-ro view back to per-user "
-               "bind mounts\n";
+  std::cout
+      << "Usage: " << argv0
+      << " [--daemon] [--verbose] [--all] [--dry-run] "
+         "[--reset-breaker] [--force] [--restore-bind] "
+         "[--no-deploy-converge]\n"
+      << "  (default)        run one maintenance cycle and exit\n"
+      << "  --daemon         resident mode: one cycle now, then every "
+      << kCyclePeriodSec << "s\n"
+      << "  --verbose        per-path drift details (debug level)\n"
+      << "  --all            scan every AI user in this cycle "
+         "(disable sharding)\n"
+      << "  --dry-run        report planned repairs only (non-root ok)\n"
+      << "  --reset-breaker  clear the failure breaker, then run\n"
+      << "  --force          ignore the host-overload gate this cycle\n"
+      << "  --restore-bind   roll the shared-ro view back to per-user "
+         "bind mounts\n"
+      << "  --no-deploy-converge  do not trigger install.sh --deploy-only "
+         "on build drift\n";
 }
 
 /// 执行一轮巡检。返回进程语义退出码（0 正常/退让，2 非 root，3 预算超时）；
@@ -2388,6 +2525,10 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
                stats.shared_migrated, stats.files_copied,
                stats.linger_disable_calls, stats.linger_disabled,
                stats.orphan_dropins_pruned, elapsed_s);
+
+  // 部署收敛放在巡检收尾：本轮挂载修复已完成，且触发失败不影响巡检结论。
+  check_deploy_convergence();
+
   g_cycle_done = true;
   if (!g_dry_run)
     breaker_reset();
@@ -2454,6 +2595,8 @@ int main(int argc, char *argv[]) {
       restore_bind = true;
     } else if (arg == "--all") {
       g_sweep_all = true;
+    } else if (arg == "--no-deploy-converge") {
+      g_no_deploy_converge = true;
     } else if (arg == "--help" || arg == "-h") {
       print_usage(argv[0]);
       return 0;
@@ -2485,6 +2628,7 @@ int main(int argc, char *argv[]) {
     logger->info("failure breaker reset by --reset-breaker");
   }
 
+  g_daemon_mode = daemon_mode;
   if (daemon_mode)
     return run_daemon(verbose, force, restore_bind);
   return run_maintenance_cycle(verbose, force, restore_bind);

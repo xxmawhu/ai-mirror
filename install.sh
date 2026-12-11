@@ -372,6 +372,20 @@ phase_build() {
 		return 1
 	fi
 
+	# 共享构建戳（issue 1268fc31）：build 取构建产物的真实 stamp（configure 时
+	# 写入 version.hpp 的 git short hash），各节点 am-mount-watch 据此判定 drift。
+	local _build_stamp
+	_build_stamp=$(deploy_scope_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}")
+	if [[ -n "$_build_stamp" ]]; then
+		if ! write_stamp_atomic "${BUILD_DIR}/.build-stamp" \
+			"build=${_build_stamp}" \
+			"head=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
+			"built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"; then
+			# [log-review] warn：构建戳写入失败只影响多节点收敛触发，不影响本节点产物
+			warn "写入共享构建戳失败: ${BUILD_DIR}/.build-stamp"
+		fi
+	fi
+
 	ok "构建"
 }
 
@@ -1038,6 +1052,22 @@ SUDOERS
 		sudo groupadd --system ai-mirror 2>/dev/null || true
 	fi
 
+	# 本机部署戳（issue 1268fc31）：记录本节点实际安装的 build 与共享目录，
+	# 供 am-mount-watch 与共享构建戳比对；原子写避免读到半截内容。
+	local _host _installed_stamp
+	_host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)
+	_installed_stamp=$(deploy_scope_build_stamp "${PREFIX}/bin/${BIN_NAME}")
+	if [[ -n "$_installed_stamp" ]]; then
+		if ! write_stamp_atomic "${DATA_DIR}/deployed.${_host}" \
+			"build=${_installed_stamp}" \
+			"release_dir=${SCRIPT_DIR}" \
+			"build_dir=${BUILD_DIR}" \
+			"installed_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"; then
+			# [log-review] warn：部署戳失败只影响多节点收敛判定，不影响本节点运行
+			warn "写入本机部署戳失败: ${DATA_DIR}/deployed.${_host}"
+		fi
+	fi
+
 	ok "安装 v${VERSION}"
 }
 
@@ -1145,6 +1175,40 @@ DEPLOY_SCOPE_MAX_LOG_BYTES=1073741824
 deploy_scope_build_stamp() {
 	local bin="$1"
 	"$bin" --version 2>/dev/null | sed -n 's/.*build: \([0-9A-Za-z._-]*\).*/\1/p' | head -1
+}
+
+# 原子写构建戳/部署戳（issue 1268fc31）：tmp 与目标同目录同文件系统，mv 原子
+# 替换；目录不可写时按需 sudo（发布目录与 /var/lib/ai-mirror 均属 root）。
+write_stamp_atomic() {
+	local target="$1"
+	shift
+	local dir
+	dir=$(dirname "$target")
+	if [[ -w "$dir" ]]; then
+		mkdir -p "$dir" || return 1
+		local tmp
+		tmp=$(mktemp "${dir}/.stamp.XXXXXX") || return 1
+		if ! printf '%s\n' "$@" >"$tmp"; then
+			rm -f "$tmp"
+			return 1
+		fi
+		if ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$target"; then
+			rm -f "$tmp"
+			return 1
+		fi
+	else
+		sudo mkdir -p "$dir" || return 1
+		local tmp
+		tmp=$(sudo mktemp "${dir}/.stamp.XXXXXX") || return 1
+		if ! printf '%s\n' "$@" | sudo tee "$tmp" >/dev/null; then
+			sudo rm -f "$tmp"
+			return 1
+		fi
+		if ! sudo chmod 0644 "$tmp" || ! sudo mv -f "$tmp" "$target"; then
+			sudo rm -f "$tmp"
+			return 1
+		fi
+	fi
 }
 
 deploy_scope_human_size() {

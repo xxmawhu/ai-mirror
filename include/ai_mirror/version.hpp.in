@@ -8,6 +8,11 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-13 (am-mount-watch 单元 Restart=on-failure 改
+//               Restart=always：on-failure 不覆盖 SIGTERM，实测 00:24:15 进程
+//               被 TERM 后服务停在 inactive，巡检/链接自愈/部署收敛停摆待人工
+//               恢复；显式 systemctl stop 仍受尊重，stop 不套用 Restart 策略)
+//
 // Last updated: 2026-12-11 (install.sh 部署戳双写：本机
 //               /var/lib/ai-mirror/deployed.<host> 供 drift 判定，
 //               共享 <release>/.git/deploy.<host> 供三节点收敛核对)

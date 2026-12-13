@@ -620,10 +620,15 @@ Type=simple
 ExecStart=${PREFIX}/bin/${MOUNT_WATCH_NAME} --daemon
 # 单一常驻进程：周期调度在进程内完成（300s + 0..30s 错峰抖动），不再由
 # timer 拉起 oneshot。单轮预算 90s(分片) < 120s(看门狗) < 300s(周期)，
-# 见 src/tools/mount_watch.cpp。超预算由看门狗 _exit(3)，Restart 拉起；
-# 正常停机 SIGTERM 即退出（无信号捕获）。SIGTERM 落在挂载变更中途时，
-# 最坏情况是一个 target 短暂未挂载，下一轮 5 分钟内修复。
-Restart=on-failure
+# 见 src/tools/mount_watch.cpp。超预算由看门狗 _exit(3)，Restart 拉起。
+# SIGTERM 落在挂载变更中途时，最坏情况是一个 target 短暂未挂载，下一轮
+# 5 分钟内修复。
+# Restart=always（2026-12-13 修正，原为 on-failure）：on-failure 不覆盖
+# SIGTERM。实测 2026-12-13T00:24:15（节点 00:23:53 启动后 11s）进程被 TERM，
+# Result=success/NRestarts=0，服务停在 inactive，巡检、链接自愈与部署收敛
+# 全部停摆 17 分钟以上待人工恢复。显式 systemctl stop 仍受尊重：systemd
+# 对 stop 不套用 Restart 策略，仅非 stop 途径的退出被拉起。
+Restart=always
 RestartSec=15s
 # 维护作业降载（2026-12-11 用户指令：先降载与限额，再修复）：
 # 以最低优先级运行，不与实盘/研究进程抢 CPU 与 IO。

@@ -7,7 +7,6 @@
 #   bash install.sh            # full install (build + deploy, sudo used only when needed)
 #   bash install.sh --build    # build only, no sudo needed
 #   bash install.sh --deploy-only  # install shared build-release artifacts, no rebuild
-#   bash install.sh --self-check   # read-only node deployment status (no sudo)
 #   bash install.sh --clean    # remove installed files (sudo needed)
 #
 # 部署范围 = 节点级：install.sh 只写执行它的节点（/usr/local/bin、
@@ -733,7 +732,7 @@ SUDOERS
 	# 每次 install 提示密码，非交互场景直接失败（neotrino 现状）。此处为**当前安装者**
 	# （SUDO_USER，主用户，本机一般已有 ALL=(ALL) ALL 密码全权 —— 白名单仅免密、
 	# 不扩张其能力）写 install/ensure 实际调用的 sudo 命令白名单（绝对路径 + 参数通配）。
-	# 命令全集见 docs/install-sudo-permissions.md（A~H 类）。
+	# 命令全集见 docs/install-sudo-permissions.md（A~G 类）。
 	# **禁止改成 %ai-mirror 组级**：组内含 AI 用户（无 sudo 全权），授权会扩张其
 	# 能力（可 root 执行 rm/tee/chmod 任意参数）——安全隔离铁律。
 	if [[ -n "${SUDO_USER:-}" ]] && [[ "$SUDO_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then

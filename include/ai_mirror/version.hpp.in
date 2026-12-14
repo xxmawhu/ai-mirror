@@ -13,7 +13,8 @@
 //               仅开机执行一次全量挂载巡检后退出；不设 Restart，安装时执行
 //               一次；部署收敛改由该开机单次运行触发，install 重启单元后
 //               第二次运行见戳已更新即不再触发，链路有界；
-//               单元删去 systemd 不认识的 LogFileMode 键)
+//               单元删去 systemd 不认识的 LogFileMode 键；注释与 docs 同步
+//               单次运行口径)
 //
 // Last updated: 2026-12-13 (am-mount-watch 单元 Restart=on-failure 改
 //               Restart=always：on-failure 不覆盖 SIGTERM，实测 00:24:15 进程

@@ -977,11 +977,11 @@ static bool read_stamp_file(const fs::path &path, core::StampFields *fields) {
   return true;
 }
 
-/// 每轮巡检收尾执行一次部署收敛检查（issue 1268fc31）。
+/// 每次运行收尾执行一次部署收敛检查（issue 1268fc31）。
 ///
 /// 判定链：本机安装戳存在 → 取其 build/build_dir/release_dir → 读共享构建戳 →
 /// 两侧 build 不同才 drift。任一环节缺数据即 debug 跳过，不猜测、不触发。
-/// 触发失败只记录，下一轮自动重试（不引入次数上限）。
+/// 触发失败只记录，下一次运行自动重试（不引入次数上限）。
 static void check_deploy_convergence() {
   auto logger = utils::get_logger();
   if (g_no_deploy_converge) {
@@ -1057,7 +1057,7 @@ static void check_deploy_convergence() {
     logger->warn("deploy converge: cannot build systemd-run argv: {}", error);
     return;
   }
-  // 固定 unit 名互斥：先查一次是否已在运行，避免每轮 drift 都撞一次
+  // 固定 unit 名互斥：先查一次是否已在运行，避免每次运行 drift 都撞一次
   // "already loaded" 并把它记成 warning（2026-12-11 实测 10:05/10:25 各一次）。
   // 只读查询，不改变任何状态。
   {

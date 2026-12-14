@@ -1421,9 +1421,13 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
                               mount_failures);
   }
 
-  if (!ctx.graft->grant_write_access(proj, username)) {
-    utils::get_logger()->warn("Failed to grant write access to: {}",
-                              proj.string());
+  // 用户 home 即项目目录（旧布局 home == proj）时，AI 用户已拥有该目录，
+  // 无需也不得授予组写：root.md §2 明确 am 不给 AI home 加 g+w。
+  if (core::path_key(fs::path(home_dir)) != core::path_key(proj)) {
+    if (!ctx.graft->grant_write_access(proj, username)) {
+      utils::get_logger()->warn("Failed to grant write access to: {}",
+                                proj.string());
+    }
   }
 
   // [P1-performance] Skip SSH StrictModes in mount_only mode.
@@ -3683,7 +3687,8 @@ int cmd_status([[maybe_unused]] bool verbose) {
   return unhealthy_count > 0 ? 1 : 0;
 }
 
-int cmd_update(const std::string &path, [[maybe_unused]] bool verbose) {
+int cmd_update(const std::string &path, [[maybe_unused]] bool verbose,
+               bool mount_only) {
   auto ctx = make_context(verbose);
 
   auto target_opt = core::PathResolver::resolve(path);
@@ -3818,7 +3823,7 @@ int cmd_update(const std::string &path, [[maybe_unused]] bool verbose) {
                               ? utils::get_effective_username()
                               : state->main_user;
 
-  return do_configure(ctx, *state, proj, main_user);
+  return do_configure(ctx, *state, proj, main_user, mount_only);
 }
 
 // ============================================================================

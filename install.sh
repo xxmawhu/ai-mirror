@@ -980,6 +980,56 @@ phase_summary() {
 	_log_file "Full log: ${INSTALL_LOG}"
 }
 
+# ---- Phase: migrate legacy share/.config ----
+# 旧版本把主用户 ~/.config 以全局共享视图 + 软链接暴露在
+# ${DATA_DIR}/share/.config（root:root 0755 共享根下，本机任意用户可读，
+# 含主用户 API key 等凭据）。现行口径为逐实体只读 bind（memory/root.md §2）。
+# 本阶段在安装完成后自动把存量 home 迁移过去：逐账户 `am update --mount-only`
+# 替换软链接、纠正 copy_files 属主；最后一个账户迁完后遗留全局 bind 由
+# do_configure 自动摘除。无遗留时只扫一遍符号链接即返回。
+phase_migrate_share_config() {
+	CURRENT_PHASE="migrate_share_config"
+	local share_config="${DATA_DIR}/share/.config"
+	local legacy=0 link
+	if mountpoint -q "$share_config" 2>/dev/null; then
+		legacy=1
+	fi
+	if [[ $legacy -eq 0 ]]; then
+		for link in /home/ai_*/.config; do
+			[[ -L "$link" ]] || continue
+			if [[ "$(readlink -f -- "$link" 2>/dev/null || true)" == "$share_config" ]]; then
+				legacy=1
+				break
+			fi
+		done
+	fi
+	if [[ $legacy -eq 0 ]]; then
+		_log_file "migrate_share_config: no legacy share config (skip)"
+		return 0
+	fi
+
+	local script="${SCRIPT_DIR}/scripts/fix-share-config.sh"
+	if [[ ! -f "$script" ]]; then
+		ERROR_MSG="Missing ${script}"
+		# [log-review] warn:降级自 error——二进制已安装完成，迁移脚本缺失不阻塞安装流程，但遗留共享视图仍向本机所有用户暴露主用户凭据，下一次部署必须修复
+		warn "存量 .config 迁移脚本缺失（${script}），遗留共享视图未清理"
+		return 1
+	fi
+
+	info "存量 .config 迁移：清理共享视图并修复既有账户"
+	# 重定向刻意由调用者（安装者）执行：install.log 归属安装者，root 只负责迁移本身。
+	# shellcheck disable=SC2024
+	if sudo -n bash "$script" >>"$INSTALL_LOG" 2>&1; then
+		ok "存量 .config 迁移完成（共享视图已清理，账户已修复）"
+		return 0
+	fi
+	local rc=$?
+	ERROR_MSG="legacy share/.config migration incomplete (exit=${rc})"
+	# [log-review] warn:降级自 error——安装产物已就绪，迁移未完成不阻塞本次部署，但遗留共享视图继续暴露凭据，需按日志重试
+	warn "存量 .config 迁移未完成（exit=${rc}），详见 ${LOG_DIR}/fix-share-config.*.log"
+	return 1
+}
+
 # ---- Binary build stamp ----
 # 从二进制 --version 抓 build stamp（configure 时写入的 git short hash）
 binary_build_stamp() {
@@ -1157,10 +1207,12 @@ main() {
 		phase_verify || return $?
 		phase_install || return $?
 		phase_summary || return $?
+		phase_migrate_share_config || return $?
 		;;
 	--deploy-only)
 		phase_setup || return $?
 		phase_deploy_only || return $?
+		phase_migrate_share_config || return $?
 		;;
 	--help | -h)
 		echo "Usage: bash $0 [--build|--deploy-only|--clean|--help]"

@@ -8,6 +8,13 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-14 (用户指令「提供脚本立刻清理 share/.config 并修复现有
+//               账户」：新增 scripts/fix-share-config.sh，经 `am update
+//               --mount-only` 逐账户迁移旧共享软链接为逐实体只读 bind 并修复
+//               copy_files 属主；update 新增 --mount-only（复用 auto-fix-all
+//               的轻量路径，跳过 SSH 与递归属主重建）；home==proj 旧布局不再
+//               grant_write_access（避免给 AI home 加 g+w，对齐 root.md §2）)
+//
 // Last updated: 2026-12-14 (用户指令修正初始化逻辑：`~/.config` 禁止复制与
 //               共享视图软链接，改为逐实体目录只读 bind（含旧链接迁移与无
 //               引用遗留全局 bind 清理）；copy_files 复制文件属主固定为主

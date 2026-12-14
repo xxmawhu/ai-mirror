@@ -8,12 +8,12 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
-// Last updated: 2026-12-14 (用户指令「提供脚本立刻清理 share/.config 并修复现有
-//               账户」：新增 scripts/fix-share-config.sh，经 `am update
-//               --mount-only` 逐账户迁移旧共享软链接为逐实体只读 bind 并修复
-//               copy_files 属主；update 新增 --mount-only（复用 auto-fix-all
-//               的轻量路径，跳过 SSH 与递归属主重建）；home==proj 旧布局不再
-//               grant_write_access（避免给 AI home 加 g+w，对齐 root.md §2）)
+// Last updated: 2026-12-14 (用户指令「这个脚本不依赖 am 的代码……立刻清理干净
+//               am 的源码，特别是 --mount-only 这类参数」：存量迁移改为独立
+//               程序 scripts/fix-share-config.sh，自行执行 mount/umount/chown，
+//               不调用 am、不读取 am 配置；撤销 update --mount-only 及配套
+//               轻量路径改动，am 对外接口回到本特性引入前状态；安装时把脚本
+//               部署为 /usr/local/bin/am-fix-share-config 并由安装阶段自动执行)
 //
 // Last updated: 2026-12-14 (用户指令修正初始化逻辑：`~/.config` 禁止复制与
 //               共享视图软链接，改为逐实体目录只读 bind（含旧链接迁移与无

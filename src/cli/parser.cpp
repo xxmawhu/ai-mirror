@@ -169,7 +169,6 @@ int parse_and_run(int argc, char **argv) {
 
   // update: supports glob — shell expands * into multiple paths
   std::vector<std::string> update_paths;
-  bool update_mount_only = false;
   auto *update_cmd = app.add_subcommand(
       "update", "修复 SSH 和挂载\n"
                 "  重新应用 SSH 密钥和 bind mount 配置，\n"
@@ -179,8 +178,6 @@ int parse_and_run(int argc, char **argv) {
       ->add_option("project_paths...", update_paths, "项目目录路径（支持多个）")
       ->required()
       ->expected(1, -1);
-  update_cmd->add_flag("--mount-only", update_mount_only,
-                       "只修复挂载与 copy_files（不改 SSH/不做递归属主重建）");
 
   // init
   std::string init_shell = "bash";
@@ -258,7 +255,7 @@ int parse_and_run(int argc, char **argv) {
   } else if (update_cmd->parsed()) {
     int ret = 0;
     for (const auto &p : update_paths) {
-      if (cmd_update(p, verbose, update_mount_only) != 0)
+      if (cmd_update(p, verbose) != 0)
         ret = 1;
     }
     return ret;

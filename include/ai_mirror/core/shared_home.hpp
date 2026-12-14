@@ -44,6 +44,11 @@ public:
   /// @return 共享视图路径；源不在主用户 home 下或映射越界返回空路径
   fs::path share_path_for(const fs::path &source) const;
 
+  /// 判断源是否禁止共享视图、必须逐实体只读 bind。
+  /// @param source 主用户侧源（已 canonical）
+  /// @return true 表示 `.config` 及其任意子项，只能逐实体 bind
+  bool direct_mount_only(const fs::path &source) const;
+
   /// 组装某一 AI 用户 home 的全部共享项。
   /// @param ai_home AI 用户 home
   /// @param sources 只读配置源列表

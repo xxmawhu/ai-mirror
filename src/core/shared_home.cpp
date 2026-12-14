@@ -16,6 +16,11 @@
 // EVIDENCE
 // plan/20261211_mount-mechanism-link-retire.md；2026-12-11 实测 4670 顶层挂载、
 // 4626 mount unit、4 条 //deleted 源层。单测：tests/unit/test_shared_home.cpp。
+//
+// LIMIT（用户 2026-12-14 指令）：共享视图不适用于含个人凭据的项。`~/.config`
+// 经共享视图会在 root:root 0755 的 share 根下形成本机所有用户可读的主用户
+// 凭据视图；该类源必须逐实体只读 bind（`direct_mount_only()`，memory/root.md
+// §2）。
 
 #include "ai_mirror/core/shared_home.hpp"
 #include "ai_mirror/core/mountinfo.hpp"
@@ -166,6 +171,16 @@ fs::path SharedHome::share_path_for(const fs::path &source) const {
   return share_root_ / rel;
 }
 
+bool SharedHome::direct_mount_only(const fs::path &source) const {
+  // 用户 2026-12-14 指令：`.config` 含个人凭据，禁止复制、禁止共享视图
+  // 软链接，只能逐实体目录只读 bind（memory/root.md §2）。
+  //
+  // 判定覆盖 `.config` 本身及其任意子项：配置里若只列 `~/.config/opencode`
+  // 等子目录，同样含凭据，必须走逐实体 bind（否则仍会在共享根下暴露）。
+  const std::string rel = relative_of(source);
+  return rel == ".config" || rel.rfind(".config/", 0) == 0;
+}
+
 std::vector<SharedEntry>
 SharedHome::plan(const fs::path &ai_home,
                  const std::vector<fs::path> &sources) const {
@@ -175,7 +190,7 @@ SharedHome::plan(const fs::path &ai_home,
   }
   for (const auto &source : sources) {
     const std::string rel = relative_of(source);
-    if (rel.empty()) {
+    if (rel.empty() || direct_mount_only(source)) {
       continue;
     }
     SharedEntry entry;

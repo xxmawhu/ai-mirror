@@ -712,7 +712,11 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
                                                           main_user, home_dir);
     const std::string target_key = target.string();
     configured_targets.insert(target_key);
+    // 用户 2026-12-14 指令（memory/root.md §2）：`.config` 禁止进入共享视图，
+    // 必须逐实体只读 bind —— 共享视图会在 root:root 0755 的 share 根下形成
+    // 一条本机所有用户可读的主用户凭据视图。
     if (spec.read_only && shared_view.enabled() &&
+        !shared_view.direct_mount_only(source) &&
         !shared_view.share_path_for(source).empty()) {
       if (shared_target_seen.insert(target_key).second) {
         shared_plans.push_back({source, target, true});
@@ -788,6 +792,10 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   // 迁移改变了内核挂载表：后续归属修复/陈旧清理必须看最新状态。
   ctx.graft->invalidate_cache();
 
+  // copy_files 目标集合：复制阶段写入，第三遍递归 chown 必须跳过（属主固定
+  // 为主用户，见 memory/root.md §2）。
+  std::set<std::string> copy_target_keys;
+
   // copy_files：主用户文件复制到 AI home（不挂载）。属主设为主用户，AI 用户
   // 不是 owner → 不能 chmod；权限无写位（源有执行位时 0555，否则 0444）。
   // 目标上的历史 bind 层先剥离，再由 ensure_copy 原子替换。
@@ -809,6 +817,7 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
           continue;
         }
         const fs::path target = fs::path(home_dir) / rel;
+        copy_target_keys.insert(core::path_key(target));
         std::string err;
         const auto outcome = core::ensure_copy(source, target, main_pw->pw_uid,
                                                main_pw->pw_gid, &err);
@@ -832,6 +841,26 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
     if (!utils::is_path_allowed(source, main_user,
                                 ctx.config.user.allowed_bases))
       continue;
+
+    // 2026-12-14：`.config` 由共享视图软链接改回逐实体只读 bind
+    // （memory/root.md §2）。目标若仍是指向共享视图的软链接，先删除链接；
+    // 否则 mount 会沿链接解析到共享路径上（那里已有全局 bind），变成叠层。
+    if (core::SharedHome::is_shared_link(target,
+                                         ctx.config.mount.shared_root)) {
+      if (!core::SharedHome::remove_shared_link(target,
+                                                ctx.config.mount.shared_root)) {
+        // [log-review] 删链接失败会导致后续 mount 叠在共享路径上，
+        // 属 error 降级 warning，并计入挂载失败交由下次 update 重试。
+        utils::get_logger()->warn(
+            "Failed to remove legacy shared-view link: {}", target.string());
+        mount_failures++;
+        continue;
+      }
+      utils::get_logger()->info(
+          "Removed legacy shared-view link (per-entity bind now): {}",
+          target.string());
+      fixes++;
+    }
 
     // Check if target is mounted and whether it's stale.
     // A bind mount becomes stale when its source is deleted, making the
@@ -1012,6 +1041,102 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
     }
   }
 
+  // 2026-12-14：`.config` 不再进入共享视图。旧版本在 share 根下留下的全局
+  // ro bind 位于 root:root 0755 目录，本机任意用户可读主用户凭据。确认没有
+  // 任何实体 home 仍指向该视图时摘除挂载与占位目录；扫描不完整或仍有引用
+  // 则保留（fail-closed：不猜、不打断仍在使用的实体）。
+  if (shared_view.enabled()) {
+    for (const auto &spec : ctx.config.mount_specs()) {
+      auto source_opt = core::PathResolver::resolve(spec.path.string());
+      if (!source_opt || !shared_view.direct_mount_only(*source_opt)) {
+        continue;
+      }
+      const fs::path share_path = shared_view.share_path_for(*source_opt);
+      if (share_path.empty() ||
+          core::SharedHome::layer_count(share_path) == 0) {
+        continue;
+      }
+      const fs::path rel =
+          fs::relative(share_path, ctx.config.mount.shared_root);
+      if (rel.empty() || rel.native().rfind("..", 0) == 0) {
+        continue;
+      }
+
+      bool scan_ok = true;
+      std::vector<fs::path> candidate_homes;
+      {
+        std::error_code scan_ec;
+        fs::directory_iterator it("/home", scan_ec);
+        for (; !scan_ec && it != fs::directory_iterator();
+             it.increment(scan_ec)) {
+          candidate_homes.push_back(it->path());
+        }
+        if (scan_ec) {
+          scan_ok = false;
+        }
+      }
+      if (scan_ok) {
+        std::error_code reg_ec;
+        fs::directory_iterator it("/var/lib/ai-mirror/projects", reg_ec);
+        for (; !reg_ec && it != fs::directory_iterator();
+             it.increment(reg_ec)) {
+          if (it->path().extension() != ".json") {
+            continue;
+          }
+          std::ifstream reg_file(it->path());
+          if (!reg_file) {
+            scan_ok = false;
+            break;
+          }
+          const auto reg = nlohmann::json::parse(reg_file, nullptr,
+                                                 /*allow_exceptions=*/false);
+          if (reg.is_discarded() || !reg.contains("project_path") ||
+              !reg["project_path"].is_string()) {
+            scan_ok = false;
+            break;
+          }
+          candidate_homes.emplace_back(reg["project_path"].get<std::string>());
+        }
+        if (reg_ec) {
+          scan_ok = false;
+        }
+      }
+      if (!scan_ok) {
+        utils::get_logger()->info(
+            "Shared view cleanup skipped (home scan incomplete): {}",
+            share_path.string());
+        continue;
+      }
+
+      bool still_linked = false;
+      for (const auto &candidate : candidate_homes) {
+        if (core::SharedHome::is_shared_link(candidate / rel,
+                                             ctx.config.mount.shared_root)) {
+          still_linked = true;
+          break;
+        }
+      }
+      if (still_linked) {
+        continue;
+      }
+
+      if (!ctx.graft->unmount(share_path, true)) {
+        // [log-review] 摘除遗留共享视图失败 = 凭据目录仍被公开，
+        // 属 error 降级 warning，保留现场待下次 update 重试。
+        utils::get_logger()->warn("Failed to detach unused shared view: {}",
+                                  share_path.string());
+        continue;
+      }
+      std::error_code rm_ec;
+      fs::remove(share_path, rm_ec);
+      utils::get_logger()->info(
+          "Detached unused shared view (credentials no longer shared): {}",
+          share_path.string());
+      fixes++;
+    }
+  }
+  ctx.graft->invalidate_cache();
+
   // Second pass: fix ownership of ALL existing mounts (including those not in
   // current config) This handles the case where mounts were created with an old
   // config and intermediate directories (e.g., .local/) were left as root:root
@@ -1156,6 +1281,12 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
 
           // Skip .am_status
           if (ep == am_status_path)
+            continue;
+
+          // copy_files 目标必须保持主用户属主（memory/root.md §2）：
+          // AI 用户不是 owner → 不能改写 shell 入口与 git 身份。递归
+          // chown 会把属主改成 AI 用户，2026-12-14 issue 现象即由此产生。
+          if (copy_target_keys.count(core::path_key(ep)) != 0)
             continue;
 
           struct stat st;

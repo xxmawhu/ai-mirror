@@ -8,6 +8,12 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-14 (用户指令修正初始化逻辑：`~/.config` 禁止复制与
+//               共享视图软链接，改为逐实体目录只读 bind（含旧链接迁移与无
+//               引用遗留全局 bind 清理）；copy_files 复制文件属主固定为主
+//               用户，Third pass 递归 chown 跳过这些目标；规则写入
+//               memory/root.md §2)
+//
 // Last updated: 2026-12-14 (按用户指令删除全部 watch 相关代码与后台进程：
 //               am-mount-watch 二进制/单元/日志轮转/部署收敛/自检链路，以及
 //               am watch FTXUI 面板、watch_stats 模块、相关测试与

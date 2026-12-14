@@ -1,5 +1,5 @@
 // DESIGN BACKGROUND
-// am-mount-watch 与 do_configure 每轮对每个 AI 用户调用
+// am-mount-watch 与 do_configure 每次运行都对每个 AI 用户调用
 // `loginctl disable-linger <user>`，以持续压制 linger 自启。本机
 // 547 个 AI 用户中实际只有 1 个 linger 标记文件，绝大多数调用是空转。
 // logind 不可用时单次 D-Bus 调用会等满 service_start_timeout=25000ms

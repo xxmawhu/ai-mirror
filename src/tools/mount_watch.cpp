@@ -20,10 +20,9 @@
 //   1 — one or more stale mounts were detected and cleaned
 //   2 — (reserved)
 //
-// Usage: am-mount-watch [--daemon] [--verbose] [--all] [--dry-run]
-//   --daemon   resident mode: run one cycle immediately, then every 5 min in
-//              this same process (systemd runs it as Type=simple).  Without
-//              --daemon the binary performs exactly one cycle and exits.
+// Usage: am-mount-watch [--verbose] [--all] [--dry-run]
+//   进程只执行一次巡检后退出；systemd 以 Type=oneshot 在开机时拉起一次
+//   （2026-12-14 用户指令：删除常驻巡检进程，只在开机检测一次挂载）。
 //   --verbose  per-path drift details
 //   --all      disable sharding (scan every AI user in one cycle)
 //   --dry-run  report planned repairs only; no mount/umount/ACL/group change
@@ -62,7 +61,6 @@
 #include <iostream>
 #include <limits>
 #include <pwd.h>
-#include <random>
 #include <sstream>
 #include <string_view>
 #include <string>
@@ -115,10 +113,11 @@ static constexpr const char *kBreakerPath =
 // 多节点部署收敛（issue 1268fc31）：
 //   install.sh 只安装执行它的节点；repo-keeper 的 scan lease 跨节点互斥，
 //   其余节点共享 worktree 已是最新、永远不再 pull → 永远不安装新产物。
-//   本巡检每轮比较「共享构建戳」（build-release/.build-stamp）与「本机安装戳」
+//   开机单次巡检比较「共享构建戳」（build-release/.build-stamp）与「本机安装戳」
 //   （/var/lib/ai-mirror/deployed.<hostname>），drift 时用固定名的 transient
 //   unit 执行 install.sh --deploy-only。固定名天然互斥，--collect 结束后回收；
-//   部署过程会重启本服务，必须放在独立 cgroup，不能在本进程内直接执行。
+//   部署过程会重启本单元（重启即再跑一次巡检），因此不能在本进程内直接执行。
+//   收敛后安装戳已更新，重启出的第二次巡检不再触发，链路有界（单层）。
 //   两侧任一缺失即跳过（fail-closed，不基于缺失数据触发部署）。
 // ---------------------------------------------------------------------------
 static constexpr const char *kDeployDataDir = "/var/lib/ai-mirror";
@@ -126,7 +125,6 @@ static constexpr const char *kDeployUnit = "ai-mirror-deploy-converge";
 static constexpr const char *kDeployLog =
     "/var/log/ai-mirror/deploy-converge.log";
 static bool g_no_deploy_converge = false;
-static bool g_daemon_mode = false;
 static constexpr const char *kInstanceLockPath =
     "/var/lib/ai-mirror/mount-watch.lock";
 
@@ -182,7 +180,7 @@ static void breaker_reset() {
 }
 
 /// 单实例锁。返回 false = 已有实例（可能卡在 D 状态）持锁，本轮跳过。
-/// 幂等：常驻进程只在首个周期建锁，后续周期复用同一 fd（避免每轮泄漏 fd）。
+/// 幂等：单次运行只用一次，重复调用复用同一 fd（避免 fd 泄漏）。
 static bool acquire_instance_lock() {
   if (g_instance_lock_fd >= 0)
     return true;
@@ -957,18 +955,15 @@ static std::string enforce_fingerprint(const std::string &main_user, uid_t uid,
 }
 
 // ---------------------------------------------------------------------------
-// Cycle / resident daemon
+// Single cycle
 // ---------------------------------------------------------------------------
 
-// 常驻进程自身调度（2026-12-11 用户指令：只保留一个后台维护进程，不再用
-// timer + oneshot 两个 unit）。周期沿用原 OnCalendar=*:0/5 的 300s 与
-// RandomizedDelaySec=30 的多节点错峰；单轮预算链路不变：
-// 90s(分片) < 120s(看门狗) < 300s(周期)。
-static constexpr int kCyclePeriodSec = 300;
-static constexpr int kCycleJitterSec = 30;
+// 单次运行（2026-12-14 用户指令：删除常驻巡检进程，只在开机检测一次挂载）。
+// 调度由 systemd 的 Type=oneshot 单元负责：开机执行一次 `--all` 全量巡检后
+// 退出，进程内不再有任何周期循环，也不再常驻。
+// 单轮预算：kCycleBudgetSec 看门狗不变。
 
-/// 关闭分片（--all）。文件级开关：原实现每轮重扫 argv，常驻模式下改由
-/// main 解析一次。
+/// 关闭分片（--all）。文件级开关：main 解析一次。
 static bool g_sweep_all = false;
 
 /// 读取 key=value 戳文件；文件不存在或不可读返回 false（调用方按缺数据跳过）。
@@ -1054,11 +1049,6 @@ static void check_deploy_convergence() {
                  release_dir->second);
     return;
   }
-  if (!g_daemon_mode) {
-    // 一次性运行只做只读报告：部署会重启本服务，单次调用链不等它完成。
-    logger->info("deploy converge: single-shot run, not triggering");
-    return;
-  }
 
   std::string error;
   const auto argv = core::build_deploy_converge_argv(
@@ -1106,12 +1096,10 @@ static void check_deploy_convergence() {
 static void print_usage(const char *argv0) {
   std::cout
       << "Usage: " << argv0
-      << " [--daemon] [--verbose] [--all] [--dry-run] "
-         "[--reset-breaker] [--force] [--restore-bind] "
-         "[--no-deploy-converge]\n"
-      << "  (default)        run one maintenance cycle and exit\n"
-      << "  --daemon         resident mode: one cycle now, then every "
-      << kCyclePeriodSec << "s\n"
+      << " [--verbose] [--all] [--dry-run] [--reset-breaker] [--force] "
+         "[--restore-bind] [--no-deploy-converge]\n"
+      << "  (default)        run one maintenance cycle and exit "
+         "(systemd oneshot at boot)\n"
       << "  --verbose        per-path drift details (debug level)\n"
       << "  --all            scan every AI user in this cycle "
          "(disable sharding)\n"
@@ -1124,8 +1112,7 @@ static void print_usage(const char *argv0) {
          "on build drift\n";
 }
 
-/// 执行一轮巡检。返回进程语义退出码（0 正常/退让，2 非 root，3 预算超时）；
-/// 常驻模式忽略返回值，按周期继续下一轮。
+/// 执行一轮巡检。返回进程语义退出码（0 正常/退让，2 非 root，3 预算超时）。
 static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
   auto logger = utils::get_logger();
   g_repair_actions = 0;
@@ -1290,9 +1277,9 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
       }
       logger->info("Sharding: users [{}, +{}) of {} ({} scheduled this cycle)",
                    shard_cursor, take, shard_total, shard.size());
-      // 时间预算必须小于单轮预算与巡检周期，否则进程仍会被杀在半路、
-      // 游标停在中间。90s(分片) < 120s(单轮预算看门狗) < 300s(周期，
-      // 由常驻进程自身调度，见 run_daemon)。
+      // 时间预算必须小于单轮预算（看门狗），否则进程仍会被杀在半路、
+      // 游标停在中间。90s(分片) < 120s(单轮预算看门狗)。开机单次运行用
+      // --all 关闭分片，不存在游标残留。
       shard_deadline =
           std::chrono::steady_clock::now() + std::chrono::seconds(90);
       sharded = true;
@@ -2584,55 +2571,14 @@ static int run_maintenance_cycle(bool verbose, bool force, bool restore_bind) {
   return 0;
 }
 
-/// 计算到下一个 5 分钟节拍的等待秒数（含 0..30s 抖动，多节点错峰）。
-/// 判据是时钟与常量，不受单轮耗时影响。
-static long seconds_until_next_tick(std::mt19937 &rng) {
-  std::uniform_int_distribution<int> jitter(0, kCycleJitterSec);
-  const auto now = std::chrono::system_clock::now();
-  const auto now_s =
-      std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch())
-          .count();
-  const auto next =
-      (now_s / kCyclePeriodSec + 1) * kCyclePeriodSec + jitter(rng);
-  const auto wait_s = next - now_s;
-  return wait_s > 0 ? static_cast<long>(wait_s) : kCyclePeriodSec;
-}
-
-/// 常驻主循环：先跑一轮（安装/重启后立即自检，等价旧 install 的 immediate
-/// check），再按节拍等待。单轮超预算由看门狗 _exit(3)，交给 systemd
-/// Restart=on-failure 拉起；D 状态由 flock 挡住新实例。
-///
-/// 终止性：本循环是服务主循环，不设次数上限（次数上限会掩盖周期调度缺陷）。
-/// 每次迭代先完成整轮（含全部早退分支）再 sleep 正秒数，g_cycle_done 与
-/// 看门狗均按轮复位；进程终止由 systemd SIGTERM 默认动作完成（无信号捕获），
-/// 因此单轮内不存在无限等待点。
-static int run_daemon(bool verbose, bool force, bool restore_bind) {
-  auto logger = utils::get_logger();
-  logger->info("daemon mode: maintenance every {}s (jitter 0..{}s)",
-               kCyclePeriodSec, kCycleJitterSec);
-  std::mt19937 rng(std::random_device{}());
-  for (;;) {
-    const int rc = run_maintenance_cycle(verbose, force, restore_bind);
-    if (rc != 0)
-      logger->warn("daemon: cycle returned {}; continuing", rc);
-    const long wait_s = seconds_until_next_tick(rng);
-    logger->info("daemon: next maintenance cycle in {}s", wait_s);
-    std::this_thread::sleep_for(std::chrono::seconds(wait_s));
-  }
-  return 0;
-}
-
 int main(int argc, char *argv[]) {
   bool verbose = false;
   bool reset_breaker = false;
   bool force = false;
   bool restore_bind = false;
-  bool daemon_mode = false;
   for (int i = 1; i < argc; i++) {
     const std::string arg(argv[i]);
-    if (arg == "--daemon") {
-      daemon_mode = true;
-    } else if (arg == "--verbose" || arg == "-v") {
+    if (arg == "--verbose" || arg == "-v") {
       verbose = true;
     } else if (arg == "--dry-run") {
       g_dry_run = true;
@@ -2677,8 +2623,5 @@ int main(int argc, char *argv[]) {
     logger->info("failure breaker reset by --reset-breaker");
   }
 
-  g_daemon_mode = daemon_mode;
-  if (daemon_mode)
-    return run_daemon(verbose, force, restore_bind);
   return run_maintenance_cycle(verbose, force, restore_bind);
 }

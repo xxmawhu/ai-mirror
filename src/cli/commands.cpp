@@ -2990,8 +2990,9 @@ int cmd_health([[maybe_unused]] bool verbose) {
         s.mount_point = sp.string();
         s.healthy = false;
         s.stale = true;
-        s.detail = "shared view not mounted (run 'am update' or wait for "
-                   "am-mount-watch)";
+        s.detail =
+            "shared view not mounted (run 'am update <project>' or reboot "
+            "for the boot-time am-mount-watch check)";
         statuses.push_back(s);
       }
     }

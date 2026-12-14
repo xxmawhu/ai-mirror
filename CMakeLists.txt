@@ -83,8 +83,8 @@ target_link_options(ai-mirror-bin PRIVATE
 )
 
 # Mount watch binary — standalone mount health checker & auto-repair
-# One resident process (--daemon) self-schedules every 5 minutes; without
-# --daemon it performs a single cycle for manual checks and CI.
+# Single shot: systemd runs it as Type=oneshot at boot (one full cycle, then
+# exit). No resident process, no self-scheduling.
 add_executable(am-mount-watch
     src/tools/mount_watch.cpp
     src/core/config.cpp

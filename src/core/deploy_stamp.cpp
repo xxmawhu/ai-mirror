@@ -5,9 +5,10 @@
 // 一个节点落地且没有任何「本节点尚未安装」的记录。
 //
 // 设计：install.sh 构建成功后写共享 `<build_dir>/.build-stamp`，安装成功后写
-// 本机 `/var/lib/ai-mirror/deployed.<hostname>`；常驻的 am-mount-watch 每轮比较
-// 两个 build stamp，drift 时用 systemd-run transient unit 执行
-// `install.sh --deploy-only`（不新增 timer、不跨节点 SSH、不各自 git pull）。
+// 本机 `/var/lib/ai-mirror/deployed.<hostname>`；开机单次运行的
+// am-mount-watch 比较两个 build stamp，drift 时用 systemd-run transient unit
+// 执行 `install.sh --deploy-only`（不新增 timer、不跨节点 SSH、不各自 git
+// pull）。
 //
 // 为什么判定放在纯函数：stamp 解析、路径校验、drift 判定与 argv 构造都只依赖
 // 字符串/路径，不 stat 共享 worktree（BeeGFS stale mount 会进入不可中断 D

@@ -594,8 +594,9 @@ phase_install() {
 				fi
 			fi
 
-			# 1) 迁移：旧版本（<= 2026-12-11）是 timer + oneshot 两个 unit。
-			#    常驻 daemon 启动前必须停掉 timer，否则两套调度并发巡检。
+			# 1) 迁移：旧版本（<= 2026-12-11）是 timer + oneshot 两个 unit，
+			#    中间版本是 Type=simple 常驻进程。旧 timer 必须删除，否则
+			#    与本单元（开机 oneshot）形成重复巡检。
 			local tmr_file="/etc/systemd/system/am-mount-watch.timer"
 			if sudo test -f "$tmr_file"; then
 				sudo systemctl stop am-mount-watch.timer 2>/dev/null || true
@@ -607,29 +608,27 @@ phase_install() {
 				_log_file "systemd: legacy am-mount-watch.timer (+drop-ins) stopped and removed"
 			fi
 
-			# 2) 创建 service 单元文件（单一常驻进程，自带 5 分钟调度）
+			# 2) 创建 service 单元文件（Type=oneshot：开机执行一次巡检后退出）
 			local svc_file="/etc/systemd/system/am-mount-watch.service"
 			sudo tee "$svc_file" >/dev/null <<UNIT_EOF
 [Unit]
-Description=am-mount-watch — AI mirror mount health checker & auto-repair (resident daemon)
+Description=am-mount-watch — AI mirror mount health check (single shot at boot)
 Documentation=https://github.com/maxx/ai-mirror
-After=local-fs.target
+After=local-fs.target network-online.target
+Wants=network-online.target
 
 [Service]
-Type=simple
-ExecStart=${PREFIX}/bin/${MOUNT_WATCH_NAME} --daemon
-# 单一常驻进程：周期调度在进程内完成（300s + 0..30s 错峰抖动），不再由
-# timer 拉起 oneshot。单轮预算 90s(分片) < 120s(看门狗) < 300s(周期)，
-# 见 src/tools/mount_watch.cpp。超预算由看门狗 _exit(3)，Restart 拉起。
-# SIGTERM 落在挂载变更中途时，最坏情况是一个 target 短暂未挂载，下一轮
-# 5 分钟内修复。
-# Restart=always（2026-12-13 修正，原为 on-failure）：on-failure 不覆盖
-# SIGTERM。实测 2026-12-13T00:24:15（节点 00:23:53 启动后 11s）进程被 TERM，
-# Result=success/NRestarts=0，服务停在 inactive，巡检、链接自愈与部署收敛
-# 全部停摆 17 分钟以上待人工恢复。显式 systemctl stop 仍受尊重：systemd
-# 对 stop 不套用 Restart 策略，仅非 stop 途径的退出被拉起。
-Restart=always
-RestartSec=15s
+Type=oneshot
+# 2026-12-14 用户指令：删除常驻巡检进程，只在开机检测一次挂载。
+# 每次开机执行一次全量巡检后进程退出：不常驻、不自调度、不设 Restart
+# （oneshot 配 Restart 会对已结束的单元无限重跑）。--all 关闭分片，单次
+# 运行必须覆盖全部 AI 用户，否则未命中的用户永远不被检查。
+ExecStart=${PREFIX}/bin/${MOUNT_WATCH_NAME} --all
+RemainAfterExit=no
+# 宿主过载门禁（load1 > 2xCPU 或内存压力）命中时本轮只记 warning 并退让，
+# 不重试：下一次机会是下次开机（或安装时重跑）。
+# 单轮预算 120s（进程内看门狗），系统层给 300s 兜底。
+TimeoutStartSec=300
 # 维护作业降载（2026-12-11 用户指令：先降载与限额，再修复）：
 # 以最低优先级运行，不与实盘/研究进程抢 CPU 与 IO。
 Nice=10
@@ -639,7 +638,6 @@ Group=root
 StandardOutput=append:/var/log/ai-mirror/mount-watch.log
 StandardError=append:/var/log/ai-mirror/mount-watch.log
 SyslogIdentifier=am-mount-watch
-LogFileMode=0644
 
 # mount_watch: minimal privileges.  It runs as root and needs:
 # - Full filesystem access (reads .am_status on BeeGFS FUSE mounts)
@@ -681,7 +679,7 @@ LOGROTATE_EOF
 				_log_file "installed: ${lr_file}"
 			fi
 
-			# 3) 重载 daemon + 启用并（重）启动常驻 service
+			# 3) 重载 daemon + 启用并执行一次巡检（安装即 immediate check）
 			if [[ $svc_rc -eq 0 ]]; then
 				# [P004-1] 显式检查 daemon-reload 失败，不再用 || true 掩蔽
 				if sudo systemctl daemon-reload 2>/dev/null; then
@@ -693,15 +691,15 @@ LOGROTATE_EOF
 					_log_file "systemd: daemon-reload failed (retry via install.sh or --restart-systemd)"
 				fi
 				sudo systemctl enable am-mount-watch.service 2>/dev/null || true
-				# restart 覆盖首次安装、旧 oneshot 升级与二进制更新；常驻进程
-				# 启动即先跑一轮（等价旧的 immediate check）。
+				# oneshot：restart 会同步跑完一次全量巡检后返回（旧 Type=simple
+				# 常驻进程同时被停掉）；此后只在开机时由 WantedBy 触发一次。
 				if sudo systemctl restart am-mount-watch.service 2>/dev/null; then
-					_log_file "systemd: resident service enabled and restarted"
-					ok "am-mount-watch 常驻服务已安装并启动（每 5 分钟巡检）"
+					_log_file "systemd: oneshot service enabled and ran once"
+					ok "am-mount-watch 已安装为开机单次巡检（oneshot，安装后已执行一次）"
 				else
-					# [log-review] warn:降级自error——重启失败可能是 systemd 环境问题，不影响主程序功能
-					warn "am-mount-watch 常驻服务启动失败，请检查: systemctl status am-mount-watch.service"
-					_log_file "systemd: resident service restart FAILED"
+					# [log-review] warn:降级自error——单次巡检失败可能是宿主过载退让或挂载异常，不影响主程序功能
+					warn "am-mount-watch 单次巡检执行失败，请检查: systemctl status am-mount-watch.service"
+					_log_file "systemd: oneshot service run FAILED"
 				fi
 			else
 				# [log-review] warn:降级自error——systemd 单元文件写入失败后单元可能不完整，但不影响 ai-mirror 主程序功能
@@ -1156,19 +1154,23 @@ phase_summary() {
 		_log_file "smoke test FAIL: ${BIN_NAME} not found"
 	fi
 
-	# Show resident am-mount-watch service status if it was installed
+	# am-mount-watch 是开机 oneshot：正常态是「已启用 + 上次运行成功」，不是常驻 active
 	if command -v systemctl &>/dev/null && [[ -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}" ]]; then
-		if systemctl is-active --quiet "am-mount-watch.service" 2>/dev/null; then
-			ok "systemd: am-mount-watch.service 运行中（常驻，每 5 分钟巡检）"
+		local mw_type mw_enabled mw_result
+		mw_type=$(systemctl show -p Type --value am-mount-watch.service 2>/dev/null || true)
+		mw_enabled=$(systemctl is-enabled am-mount-watch.service 2>/dev/null || true)
+		mw_result=$(systemctl show -p Result --value am-mount-watch.service 2>/dev/null || true)
+		if [[ "$mw_type" == "oneshot" && "$mw_enabled" == "enabled" ]] && [[ -z "$mw_result" || "$mw_result" == "success" ]]; then
+			ok "systemd: am-mount-watch 开机单次巡检已启用（oneshot，上次结果 ${mw_result:-pending}）"
 		else
-			# [log-review] warn:降级自error——服务未运行可能因系统无 systemd 或安装阶段配置失败，属于预期内场景，不影响主程序功能
-			warn "systemd: am-mount-watch.service 未运行"
+			# [log-review] warn:降级自error——单元状态异常可能因系统无 systemd 或安装阶段配置失败，不影响主程序功能
+			warn "systemd: am-mount-watch 单元状态异常（type=${mw_type:-unknown} enabled=${mw_enabled:-unknown} result=${mw_result:-unknown}）"
 		fi
 		if systemctl is-active --quiet "am-mount-watch.timer" 2>/dev/null; then
 			# [log-review] warn:降级自error——旧 timer 残留会造成重复巡检，需人工清理，不阻塞安装结论
-			warn "systemd: 旧 am-mount-watch.timer 仍在运行（与常驻进程重复巡检），请清理该单元"
+			warn "systemd: 旧 am-mount-watch.timer 仍在运行（与开机巡检重复），请清理该单元"
 		fi
-		_log_file "systemd status: $(systemctl is-active am-mount-watch.service 2>/dev/null || echo unknown)"
+		_log_file "systemd status: type=${mw_type:-unknown} enabled=${mw_enabled:-unknown} result=${mw_result:-unknown}"
 	fi
 
 	_log_file "Full log: ${INSTALL_LOG}"
@@ -1240,7 +1242,7 @@ deploy_scope_human_size() {
 
 # 只读采集本节点部署状态：打印 [deploy-scope] 行并设置 DEPLOY_SCOPE_RESULT
 deploy_scope_check() {
-	local node expect_build installed_build drift service_type service_state logrotate_state
+	local node expect_build installed_build drift service_type service_enabled service_result logrotate_state
 	local log_bytes binary_mtime installed_dir
 	local -a reasons=()
 
@@ -1266,8 +1268,11 @@ deploy_scope_check() {
 
 	service_type=$(systemctl show am-mount-watch.service -p Type --value 2>/dev/null || true)
 	[[ -n "$service_type" ]] || service_type=unknown
-	service_state=$(systemctl is-active am-mount-watch.service 2>/dev/null || true)
-	[[ -n "$service_state" ]] || service_state=unknown
+	# 开机 oneshot：正常态是「已启用且上次运行成功」，不是常驻 active。
+	service_enabled=$(systemctl is-enabled am-mount-watch.service 2>/dev/null || true)
+	[[ -n "$service_enabled" ]] || service_enabled=unknown
+	service_result=$(systemctl show am-mount-watch.service -p Result --value 2>/dev/null || true)
+	[[ -n "$service_result" ]] || service_result=unknown
 
 	logrotate_state=missing
 	[[ -f /etc/logrotate.d/am-mount-watch ]] && logrotate_state=present
@@ -1278,8 +1283,9 @@ deploy_scope_check() {
 	[[ -f "${installed_dir}/${MOUNT_WATCH_NAME}" ]] || reasons+=(binary_missing)
 	[[ "$drift" == "yes" ]] && reasons+=(binary_drift)
 	[[ "$installed_build" == "$expect_build" ]] || reasons+=(build_stamp_mismatch)
-	[[ "$service_type" == "simple" ]] || reasons+=(service_unit_stale)
-	[[ "$service_state" == "active" ]] || reasons+=(service_inactive)
+	[[ "$service_type" == "oneshot" ]] || reasons+=(service_unit_stale)
+	[[ "$service_enabled" == "enabled" ]] || reasons+=(service_not_enabled)
+	[[ -z "$service_result" || "$service_result" == "success" ]] || reasons+=(service_last_run_failed)
 	[[ "$logrotate_state" == "present" ]] || reasons+=(logrotate_missing)
 	((log_bytes <= DEPLOY_SCOPE_MAX_LOG_BYTES)) || reasons+=(log_too_large)
 
@@ -1289,7 +1295,7 @@ deploy_scope_check() {
 	echo "[deploy-scope] node=${node}"
 	echo "[deploy-scope] expect_build=${expect_build} installed_build=${installed_build:-unknown} binary_drift=${drift}"
 	echo "[deploy-scope] binary=${installed_dir}/${MOUNT_WATCH_NAME} mtime=${binary_mtime}"
-	echo "[deploy-scope] type=${service_type} active=${service_state} logrotate=${logrotate_state} mount_watch_log=$(deploy_scope_human_size "$log_bytes")"
+	echo "[deploy-scope] type=${service_type} enabled=${service_enabled} last_result=${service_result} logrotate=${logrotate_state} mount_watch_log=$(deploy_scope_human_size "$log_bytes")"
 	if [[ "$DEPLOY_SCOPE_RESULT" == "PASS" ]]; then
 		echo "[deploy-scope] result=PASS reasons=none"
 		return 0
@@ -1358,17 +1364,17 @@ phase_restart_systemd() {
 		return 1
 	fi
 
-	log "重启 am-mount-watch systemd 服务..."
+	log "执行一次 am-mount-watch 巡检（oneshot）..."
 	# [P004-1] 显式检查 daemon-reload 失败，不再用 || true 掩蔽
 	if sudo systemctl daemon-reload 2>/dev/null; then
 		_log_file "systemd: daemon-reload OK"
 	else
-		# [log-review] warn:降级自error——daemon-reload 失败不阻断重启流程（service 文件已存在），主程序功能不受影响
+		# [log-review] warn:降级自error——daemon-reload 失败不阻断执行流程（service 文件已存在），主程序功能不受影响
 		warn "systemd: daemon-reload 失败（将尝试继续，service 文件可能未生效）"
 		_log_file "systemd: daemon-reload FAILED"
 	fi
 
-	# 旧版本 timer 可能残留（升级路径）：先停掉，避免与常驻进程并发巡检。
+	# 旧版本 timer 可能残留（升级路径）：先停掉，避免与本单元重复巡检。
 	if sudo test -f /etc/systemd/system/am-mount-watch.timer || sudo test -d /etc/systemd/system/am-mount-watch.timer.d; then
 		sudo systemctl stop am-mount-watch.timer 2>/dev/null || true
 		sudo systemctl disable am-mount-watch.timer 2>/dev/null || true
@@ -1379,18 +1385,20 @@ phase_restart_systemd() {
 	fi
 
 	if sudo systemctl restart am-mount-watch.service 2>/dev/null; then
-		ok "am-mount-watch 常驻服务已重启（每 5 分钟巡检）"
-		_log_file "systemd: resident service restarted"
+		ok "am-mount-watch 单次巡检已执行（oneshot，不常驻）"
+		_log_file "systemd: oneshot service ran once"
 	else
-		# [log-review] warn:降级自error——重启失败可能是 systemd/dbus 环境问题，不影响主程序
-		warn "am-mount-watch 服务重启失败，请检查: systemctl status am-mount-watch.service"
+		# [log-review] warn:降级自error——单次巡检失败可能是宿主过载退让，不影响主程序
+		warn "am-mount-watch 执行失败，请检查: systemctl status am-mount-watch.service"
 	fi
 
-	if systemctl is-active --quiet "am-mount-watch.service" 2>/dev/null; then
-		ok "am-mount-watch.service 运行中（常驻）"
+	local mw_result
+	mw_result=$(systemctl show -p Result --value am-mount-watch.service 2>/dev/null || true)
+	if [[ -z "$mw_result" || "$mw_result" == "success" ]]; then
+		ok "am-mount-watch.service 上次运行结果 success（oneshot）"
 	else
-		# [log-review] warn:降级自error——服务未运行可能因环境问题，不影响主程序
-		warn "am-mount-watch.service 未运行，请检查: systemctl status am-mount-watch.service"
+		# [log-review] warn:降级自error——运行结果非 success 需人工研判，不影响主程序
+		warn "am-mount-watch.service 上次运行结果 ${mw_result}，请检查: systemctl status am-mount-watch.service"
 	fi
 }
 
@@ -1526,7 +1534,7 @@ phase_clean() {
 		else
 			_log_file "systemd: daemon-reload FAILED (after cleanup)"
 		fi
-		_log_file "systemd: resident service stopped, disabled, removed (legacy timer too)"
+		_log_file "systemd: oneshot service stopped, disabled, removed (legacy timer too)"
 		sudo rm -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}"
 		log "  Removed am-mount-watch binary + systemd 服务"
 		ok "am-mount-watch systemd 服务已清理"
@@ -1584,7 +1592,7 @@ main() {
 		echo "  --deploy-only   Install from existing ${BUILD_DIR}/bin (no rebuild, sudo needed)"
 		echo "  --self-check    Read-only node deployment check (no sudo, FAIL exit=1)"
 		echo "  --clean         Remove all installed files (sudo needed)"
-		echo "  --restart-systemd  Restart resident am-mount-watch service"
+		echo "  --restart-systemd  执行一次 am-mount-watch 巡检（oneshot，不常驻）"
 		echo "  --help          Show this help"
 		;;
 	*)

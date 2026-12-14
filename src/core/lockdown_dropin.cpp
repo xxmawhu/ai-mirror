@@ -1,6 +1,6 @@
 // 回收已删账号的 systemd --user 锁定 drop-in（issue 75e4ccc9）。
 //
-// 背景：`am-mount-watch` 与 `am` 的 `do_configure()` 都只对「当前存在的 AI
+// 背景：`am` 的 `do_configure()` 只对「当前存在的 AI
 // 用户」写/校验 `user@<uid>.service.d/00-ai-mirror-lockdown.conf`，账号删除后
 // drop-in 永久残留。drop-in 以 UID 为键，一旦该 UID 被新账号（含人类账号）
 // 复用，残留内容会静默把新账号的 systemd --user 换成 /bin/false。
@@ -115,7 +115,7 @@ bool has_managed_marker(std::string_view content) {
     return true;
   const char next = line[marker.size()];
   // 历史版本首行为 "# Managed by ai-mirror: disable systemd --user"
-  // （无 "(mount_watch)"），同属本项目产物，按分隔符放行；后缀字符
+  // （无括号后缀），同属本项目产物，按分隔符放行；后缀字符
   // （如 "-evil"）一律不放行。
   return next == ' ' || next == '(' || next == ':' || next == '\t';
 }

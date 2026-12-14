@@ -179,16 +179,6 @@ int parse_and_run(int argc, char **argv) {
       ->required()
       ->expected(1, -1);
 
-  // watch
-  std::string watch_path, watch_user;
-  auto *watch_cmd = app.add_subcommand(
-      "watch", "实时监控\n"
-               "  以 htop 风格实时监控所有 ai-user 的状态\n"
-               "  可选参数：指定项目路径和/或用户名进行过滤");
-  watch_cmd->add_option("project_path", watch_path,
-                        "项目目录路径（可选，用于过滤）");
-  watch_cmd->add_option("ai_user", watch_user, "AI 用户名（可选，用于过滤）");
-
   // init
   std::string init_shell = "bash";
   auto *init_cmd = app.add_subcommand(
@@ -271,8 +261,6 @@ int parse_and_run(int argc, char **argv) {
     return ret;
   } else if (frz_cmd->parsed()) {
     return cmd_frz(frz_path, verbose);
-  } else if (watch_cmd->parsed()) {
-    return cmd_watch(watch_path, watch_user, verbose);
   }
 
   return 1;

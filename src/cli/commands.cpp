@@ -14,7 +14,6 @@
 #include "ai_mirror/core/user_manager.hpp"
 #include "ai_mirror/daemon/health_check.hpp"
 #include "ai_mirror/daemon/mount_cleaner.hpp"
-#include "ai_mirror/daemon/watch_stats.hpp"
 #include "ai_mirror/security/path_validator.hpp"
 #include "ai_mirror/utils/logger.hpp"
 #include "ai_mirror/utils/shell.hpp"
@@ -43,13 +42,6 @@
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
-
-// FTXUI for watch TUI
-#include <ftxui/component/component.hpp>
-#include <ftxui/component/screen_interactive.hpp>
-#include <ftxui/dom/elements.hpp>
-#include <ftxui/dom/table.hpp>
-#include <pthread.h>
 
 namespace fs = std::filesystem;
 
@@ -762,7 +754,7 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
 
   // 共享只读视图迁移：确保全局 ro bind 存在，再把该实体 home 内的同名
   // per-entity bind 逐层剥离并替换为符号链接。失败逐项跳过（fail-closed），
-  // 保留原挂载，下一轮 am update / mount-watch 重试。
+  // 保留原挂载，下一次 am update 重试。
   for (const auto &plan : shared_plans) {
     if (!utils::is_path_allowed(plan.source, main_user,
                                 ctx.config.user.allowed_bases)) {
@@ -1420,7 +1412,7 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
     }
   } // end if (!mount_only) — skip SSH StrictModes
 
-  // Persist mount info to .am_status so mount_watch can read it
+  // Persist mount info to .am_status so later health checks can read it
   if (!core::UserManager::update_state_mounts(username, home_dir,
                                               ctx.config.user.prefix)) {
     utils::get_logger()->warn(
@@ -2990,9 +2982,7 @@ int cmd_health([[maybe_unused]] bool verbose) {
         s.mount_point = sp.string();
         s.healthy = false;
         s.stale = true;
-        s.detail =
-            "shared view not mounted (run 'am update <project>' or reboot "
-            "for the boot-time am-mount-watch check)";
+        s.detail = "shared view not mounted (run 'am update <project>')";
         statuses.push_back(s);
       }
     }
@@ -3842,260 +3832,6 @@ int cmd_auto_fix_all(bool verbose) {
     std::cout << "  [FAIL] " << m.target.string() << std::endl;
   }
   return 1;
-}
-
-// ============================================================================
-// cmd_watch: FTXUI-based real-time monitoring for ai-users
-// ============================================================================
-
-namespace {
-using namespace ftxui;
-
-// Format memory with auto unit selection
-std::string format_memory(unsigned long mb) {
-  unsigned long kb = mb * 1024;
-  std::ostringstream ss;
-  if (kb < 1024) {
-    ss << kb << "K";
-  } else if (kb < 1024 * 1024) {
-    ss << std::fixed << std::setprecision(1) << (kb / 1024.0) << "M";
-  } else {
-    ss << std::fixed << std::setprecision(2) << (kb / (1024.0 * 1024.0)) << "G";
-  }
-  return ss.str();
-}
-
-// Pad string to fixed width (truncate if too long)
-std::string pad_col(const std::string &s, size_t width) {
-  if (s.size() >= width)
-    return s.substr(0, width);
-  return s + std::string(width - s.size(), ' ');
-}
-
-// Build FTXUI table from stats (sorted: active users first)
-Element render_stats_table(std::vector<daemon::UserStats> stats) {
-  // Sort: logged_in users first, then by CPU%
-  std::stable_sort(stats.begin(), stats.end(),
-                   [](const daemon::UserStats &a, const daemon::UserStats &b) {
-                     if (a.logged_in != b.logged_in)
-                       return a.logged_in > b.logged_in;
-                     return a.cpu_percent > b.cpu_percent;
-                   });
-
-  // Column widths: Username=24, CPU%=8, Mem=10, Procs=6, SSH=8
-  auto header = hbox({
-      text(pad_col("Username", 24)) | bold,
-      text(pad_col("CPU%", 8)) | bold,
-      text(pad_col("Mem", 10)) | bold,
-      text(pad_col("Procs", 6)) | bold,
-      text(pad_col("SSH", 8)) | bold,
-  });
-
-  std::vector<Element> rows;
-  rows.push_back(header);
-  rows.push_back(text(std::string(56, '-')) | dim); // underline below header
-
-  size_t row_idx = 0;
-  for (const auto &s : stats) {
-    std::ostringstream cpu_ss;
-    cpu_ss << std::fixed << std::setprecision(1) << s.cpu_percent;
-
-    // CPU color: gradient from gray → green → yellow → red
-    Color cpu_color;
-    if (s.cpu_percent > 80)
-      cpu_color = Color::Red;
-    else if (s.cpu_percent > 60)
-      cpu_color = Color::OrangeRed1;
-    else if (s.cpu_percent > 40)
-      cpu_color = Color::Yellow;
-    else if (s.cpu_percent > 20)
-      cpu_color = Color::Green;
-    else if (s.cpu_percent > 5)
-      cpu_color = Color::GreenLight;
-    else
-      cpu_color = Color::GrayLight;
-
-    // Username: bold if active
-    auto name_elem = s.logged_in ? text(pad_col(s.username, 24)) | bold
-                                 : text(pad_col(s.username, 24));
-
-    // SSH: light green + bold if active
-    Element ssh_elem = s.logged_in ? text(pad_col("active", 8)) |
-                                         color(Color::GreenLight) | bold
-                                   : text(pad_col("no", 8)) | dim;
-
-    rows.push_back(hbox({
-        name_elem,
-        text(pad_col(cpu_ss.str(), 8)) | color(cpu_color),
-        text(pad_col(format_memory(s.memory_mb), 10)),
-        text(pad_col(std::to_string(s.process_count), 6)),
-        std::move(ssh_elem),
-    }));
-    row_idx++;
-
-    // Separator every 5 rows for visual grouping
-    if (row_idx % 5 == 0 && row_idx < stats.size()) {
-      rows.push_back(text(std::string(56, '-')) | dim);
-    }
-  }
-
-  return vbox(rows) | border;
-}
-} // anonymous namespace
-
-int cmd_watch(const std::string &watch_path, const std::string &watch_user,
-              bool verbose) {
-  auto ctx = make_context(verbose);
-  std::string main_user = utils::get_effective_username();
-
-  // Resolve optional path filter
-  std::optional<std::string> path_filter;
-  if (!watch_path.empty()) {
-    auto resolved = core::PathResolver::resolve(watch_path);
-    if (!resolved) {
-      std::cerr << "Invalid path: " << watch_path << std::endl;
-      return 1;
-    }
-    path_filter = resolved->string();
-  }
-
-  // Print startup message (for test compatibility)
-  std::cout << "Starting ai-mirror watch... Press Ctrl+C to exit.\n";
-
-  auto screen = ScreenInteractive::Fullscreen();
-
-  // Shared state for periodic data refresh
-  auto stats = std::make_shared<std::vector<daemon::UserStats>>();
-  auto empty_msg = std::make_shared<bool>(true);
-  auto refresh_interval = std::make_shared<int>(5); // Default 5 seconds
-
-  // Cached user list — only refresh every 30s to avoid re-reading /etc/passwd
-  constexpr auto user_list_ttl = std::chrono::seconds(30);
-  auto cached_usernames = std::make_shared<std::vector<std::string>>();
-  auto cached_uids = std::make_shared<std::vector<uid_t>>();
-  auto last_user_refresh =
-      std::make_shared<std::chrono::steady_clock::time_point>();
-
-  // Periodic data refresh via a separate thread
-  std::atomic<bool> running{true};
-  std::thread refresh_thread([&]() {
-    while (running) {
-      auto now = std::chrono::steady_clock::now();
-
-      // Refresh user list only every 30 seconds
-      bool need_user_refresh =
-          !last_user_refresh || (now - *last_user_refresh) >= user_list_ttl;
-
-      if (need_user_refresh) {
-        auto users = ctx.user_mgr->list_ai_users();
-        std::vector<std::string> usernames;
-        std::vector<uid_t> uids;
-
-        for (const auto &u : users) {
-          if (is_ai_user_of(u, main_user, ctx.config.user.prefix)) {
-
-            // Filter by user name if provided
-            if (!watch_user.empty() && u.username != watch_user) {
-              continue;
-            }
-
-            // Filter by project path if provided
-            if (path_filter) {
-              const std::string &project =
-                  u.project_path.empty() ? u.home_dir : u.project_path;
-              if (project != *path_filter) {
-                continue;
-              }
-            }
-
-            usernames.push_back(u.username);
-            uids.push_back(u.uid);
-          }
-        }
-
-        *cached_usernames = std::move(usernames);
-        *cached_uids = std::move(uids);
-        *last_user_refresh = now;
-      }
-
-      if (cached_usernames->empty()) {
-        *empty_msg = true;
-        stats->clear();
-      } else {
-        *empty_msg = false;
-        // Single /proc scan + single ps call for all users
-        auto uid_stats = daemon::gather_all_uid_stats();
-        *stats = daemon::build_user_stats(*cached_usernames, *cached_uids,
-                                          uid_stats);
-      }
-
-      screen.PostEvent(Event::Custom);
-
-      // Sleep with interrupt check (100ms granularity)
-      for (int i = 0; i < *refresh_interval * 10 && running; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
-    }
-  });
-
-  auto renderer = Renderer([&, stats, empty_msg, main_user, refresh_interval] {
-    auto now = std::chrono::system_clock::now();
-    auto now_c = std::chrono::system_clock::to_time_t(now);
-    std::ostringstream time_ss;
-    time_ss << std::put_time(std::localtime(&now_c), "%Y-%m-%d %H:%M:%S");
-
-    if (*empty_msg) {
-      return vbox({
-                 text("No ai-users found for " + main_user) |
-                     color(Color::Yellow) | bold | hcenter,
-                 text("Create one with: am create <project_path>") | dim |
-                     hcenter,
-             }) |
-             border | flex;
-    }
-
-    return vbox({
-               hbox({
-                   text("ai-mirror watch - " + main_user + "'s ai-users") |
-                       bold | color(Color::Cyan),
-                   filler(),
-                   text("Press q/Esc to exit") | dim,
-               }),
-               separator(),
-               render_stats_table(*stats),
-               separator(),
-               hbox({
-                   text("Refresh: " + std::to_string(*refresh_interval) + "s") |
-                       color(Color::Cyan),
-                   text(" | "),
-                   text(std::to_string(stats->size()) + " users") |
-                       color(Color::Cyan),
-                   text(" | "),
-                   text("Last update: " + time_ss.str()) | color(Color::Cyan),
-               }),
-           }) |
-           border | flex;
-  });
-
-  auto component = CatchEvent(renderer, [&](Event event) {
-    if (event == Event::Character('q') || event == Event::Escape) {
-      screen.Exit();
-      return true;
-    }
-    // FTXUI handles Ctrl+C automatically (cleanup on interrupt)
-    return false;
-  });
-
-  screen.Loop(component);
-
-  running = false;
-  refresh_thread.join();
-
-  // Print exit message (for test compatibility)
-  std::cout << "Watch stopped.\n";
-  std::cout.flush();
-
-  return 0;
 }
 
 // cmd_init: Output shell integration function (zoxide-style)

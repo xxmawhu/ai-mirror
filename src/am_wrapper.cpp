@@ -11,7 +11,7 @@
 //   frz, bg
 //
 // Commands NOT requiring sudo (read-only or ssh-based):
-//   cd, list, health, config, status, watch, init
+//   cd, list, health, config, status, init
 //
 // User calls: am <command> [args]
 // Wrapper detects command needs sudo + non-root → exec sudo ai-mirror-bin

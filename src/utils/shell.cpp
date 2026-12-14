@@ -1053,7 +1053,7 @@ int reconcile_ai_user_groups(
       changes++;
     } else {
       // [log-review] warn:降级自error——usermod 失败不影响系统正常运行，
-      // 组修复将在下一轮 mount-watch 循环中重试
+      // 组修复将在下一次 am update 时重试
       logger->warn("Reconciled: failed to add '{}' to group '{}': {}", ai_user,
                    g, result.stderr_output);
     }
@@ -1067,7 +1067,7 @@ int reconcile_ai_user_groups(
       changes++;
     } else {
       // [log-review] warn:降级自error——gpasswd 失败不影响系统正常运行，
-      // 组修复将在下一轮 mount-watch 循环中重试
+      // 组修复将在下一次 am update 时重试
       logger->warn("Reconciled: failed to remove '{}' from group '{}': {}",
                    ai_user, g, result.stderr_output);
     }

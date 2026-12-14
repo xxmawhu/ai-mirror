@@ -402,7 +402,7 @@ bool Graft::bind_mount(const fs::path &source, const fs::path &target,
   // 每层各自一个 mountinfo 条目 / systemd mount unit，且 target 仍只显示
   // 最上层内容 —— 外观正常、规模持续膨胀（98.7 实测 57 个 target 累积
   // 58 层冗余，见 plan/20261208_mount-overload.md P0-4）。旧实现在此处只
-  // 记日志不返回，因此每次 am update / mount_watch 都会再叠一层。
+  // 记日志不返回，因此每次 am update 都会再叠一层。
   // 归属修复由调用方（cmd_update 的 is_mounted 分支）在 continue 前完成，
   // 模式变更由 mode-change 分支先 umount 再调用本函数，故此处早退安全。
   if (is_mounted_live(target)) {

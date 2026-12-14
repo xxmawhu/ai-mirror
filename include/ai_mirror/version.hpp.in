@@ -8,6 +8,13 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-14 (按用户指令删除全部 watch 相关代码与后台进程：
+//               am-mount-watch 二进制/单元/日志轮转/部署收敛/自检链路，以及
+//               am watch FTXUI 面板、watch_stats 模块、相关测试与
+//               third_party/ftxui 一并移除；install.sh 升级时一次性清除旧
+//               单元/二进制/logrotate/日志；README/completions/docs/rules
+//               同步去除 watch 入口，无残留后台进程)
+//
 // Last updated: 2026-12-14 (删除常驻巡检进程：am-mount-watch 去掉 --daemon
 //               与进程内 300s 调度，单元改 Type=oneshot + ExecStart --all，
 //               仅开机执行一次全量挂载巡检后退出；不设 Restart，安装时执行

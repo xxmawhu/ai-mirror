@@ -10,7 +10,7 @@
 
 namespace ai_mirror::core {
 
-/// Drop-in 文件名（与 mount_watch / do_configure 写入侧一致）。
+/// Drop-in 文件名（与 do_configure 写入侧一致）。
 inline constexpr const char *kLockdownDropinFile = "00-ai-mirror-lockdown.conf";
 /// 首行管理标记：只有首行命中才认定为本项目产物。
 inline constexpr const char *kLockdownManagedMarker = "# Managed by ai-mirror";

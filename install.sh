@@ -33,15 +33,10 @@ CONFIG_DIR="${AI_MIRROR_CONFIG_DIR:-/etc/ai-mirror}"
 DATA_DIR="${AI_MIRROR_DATA_DIR:-/var/lib/ai-mirror}"
 BIN_NAME="ai-mirror-bin"
 WRAPPER_NAME="am"
-MOUNT_WATCH_NAME="am-mount-watch"
 
 # ---- Error Tracking ----
 CURRENT_PHASE="init"
 ERROR_MSG=""
-# --self-check 是只读检查：FAIL 表示节点产物落后（检查结论），不是安装故障，
-# 不应生成 install-fail 报告。
-SUPPRESS_FAIL_REPORT=0
-
 # ---- Colors ----
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -80,9 +75,6 @@ generate_fail_report() {
 	local exit_code=$?
 	# Only generate report on non-zero exit
 	[[ $exit_code -eq 0 ]] && return 0
-	# 只读自检的 FAIL 是产物落后结论，不落安装失败报告（见 SUPPRESS_FAIL_REPORT）
-	[[ "${SUPPRESS_FAIL_REPORT:-0}" -eq 1 ]] && return "$exit_code"
-
 	local report_ts
 	report_ts=$(date '+%Y%m%d-%H%M%S')
 	local report_file="${LOG_DIR}/install-fail-${report_ts}.md"
@@ -372,20 +364,6 @@ phase_build() {
 		return 1
 	fi
 
-	# 共享构建戳（issue 1268fc31）：build 取构建产物的真实 stamp（configure 时
-	# 写入 version.hpp 的 git short hash），各节点 am-mount-watch 据此判定 drift。
-	local _build_stamp
-	_build_stamp=$(deploy_scope_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}")
-	if [[ -n "$_build_stamp" ]]; then
-		if ! write_stamp_atomic "${BUILD_DIR}/.build-stamp" \
-			"build=${_build_stamp}" \
-			"head=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
-			"built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"; then
-			# [log-review] warn：构建戳写入失败只影响多节点收敛触发，不影响本节点产物
-			warn "写入共享构建戳失败: ${BUILD_DIR}/.build-stamp"
-		fi
-	fi
-
 	ok "构建"
 }
 
@@ -452,6 +430,53 @@ cleanup_old_versions() {
 			sudo rm -f "$f"
 		fi
 	done
+}
+
+# ---- Legacy watch cleanup ----
+# 2026-12-14 用户指令：删除所有 watch 相关代码与后台进程。旧版本安装过
+# am-mount-watch（timer / Type=simple 常驻 / Type=oneshot 三种形态），升级到
+# 本版本后这些单元必须彻底移除，否则残留单元会在开机或定时器触发时启动一个
+# 已不存在的 binary（或旧 binary）形成后台进程。
+# 幂等：无残留时只做存在性检查，不调用 systemctl 的写操作。
+remove_legacy_mount_watch() {
+	local legacy=0 unit_file legacy_log
+	for unit_file in /etc/systemd/system/am-mount-watch.service /etc/systemd/system/am-mount-watch.timer; do
+		if sudo test -f "$unit_file" || sudo test -d "${unit_file}.d"; then
+			legacy=1
+			sudo systemctl stop "$(basename "$unit_file")" 2>/dev/null || true
+			sudo systemctl disable "$(basename "$unit_file")" 2>/dev/null || true
+			sudo rm -f "$unit_file"
+			sudo rm -rf "${unit_file}.d"
+		fi
+	done
+	if sudo test -f "${PREFIX}/bin/am-mount-watch"; then
+		legacy=1
+		sudo rm -f "${PREFIX}/bin/am-mount-watch"
+	fi
+	if sudo test -f /etc/logrotate.d/am-mount-watch; then
+		legacy=1
+		sudo rm -f /etc/logrotate.d/am-mount-watch
+	fi
+	local f
+	legacy_log=0
+	for f in /var/log/ai-mirror/mount-watch.log /var/log/ai-mirror/deploy-converge.log; do
+		if sudo test -f "$f"; then
+			legacy_log=1
+			sudo rm -f "$f"
+		fi
+	done
+	if ((legacy_log == 1)); then
+		sudo rmdir /var/log/ai-mirror 2>/dev/null || true
+	fi
+	if ((legacy == 1)); then
+		if command -v systemctl &>/dev/null; then
+			sudo systemctl daemon-reload 2>/dev/null || true
+			sudo systemctl reset-failed am-mount-watch.service am-mount-watch.timer 2>/dev/null || true
+		fi
+		log "已移除旧 am-mount-watch 单元/二进制/日志轮转配置（watch 功能已删除）"
+		_log_file "removed legacy am-mount-watch unit/binary/logrotate/logs"
+	fi
+	return 0
 }
 
 # ---- Phase: Install ----
@@ -525,191 +550,16 @@ phase_install() {
 	fi
 	cd "${SCRIPT_DIR}"
 
-	# Install am-mount-watch (standalone mount health checker for systemd)
-	if [[ -f "${BUILD_DIR}/bin/${MOUNT_WATCH_NAME}" ]]; then
-		_log_file "install ${MOUNT_WATCH_NAME}: installing from ${BUILD_DIR}/bin/..."
-		local SRC_CHECK
-		SRC_CHECK=$(md5sum "${BUILD_DIR}/bin/${MOUNT_WATCH_NAME}" 2>/dev/null | cut -d' ' -f1)
-		_log_file "install ${MOUNT_WATCH_NAME}: src_checksum=${SRC_CHECK}"
+	# 共享只读视图根（issue 3c0ef406）：只读配置项在此各落 1 条全局 ro bind，
+	# AI home 内是指向它的符号链接，挂载总量不随实体数增长。root:root 0755。
+	sudo mkdir -p "${DATA_DIR}/share"
+	sudo chown root:root "${DATA_DIR}/share"
+	sudo chmod 0755 "${DATA_DIR}/share"
 
-		# Use explicit rm+cp+chmod instead of 'sudo install' to avoid
-		# silent failures observed in post-merge hook context where
-		# sudo install reports success but target binary unchanged.
-		local INSTALL_OK=false
-		for attempt in 1 2 3; do
-			# Remove target first to bust any FS cache or hardlink
-			sudo rm -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}" 2>/dev/null
-			sleep 1
-			# Copy fresh from source
-			sudo cp "${BUILD_DIR}/bin/${MOUNT_WATCH_NAME}" "${PREFIX}/bin/${MOUNT_WATCH_NAME}" 2>/dev/null
-			sudo chmod 0755 "${PREFIX}/bin/${MOUNT_WATCH_NAME}" 2>/dev/null
-			sync 2>/dev/null || true
-
-			local DST_CHECK
-			DST_CHECK=$(md5sum "${PREFIX}/bin/${MOUNT_WATCH_NAME}" 2>/dev/null | cut -d' ' -f1)
-			if [[ "$SRC_CHECK" == "$DST_CHECK" ]]; then
-				INSTALL_OK=true
-				_log_file "install ${MOUNT_WATCH_NAME}: attempt ${attempt} OK (checksum match)"
-				break
-			else
-				_log_file "install ${MOUNT_WATCH_NAME}: attempt ${attempt} checksum mismatch (src=${SRC_CHECK} dst=${DST_CHECK})"
-			fi
-			sleep 1
-		done
-
-		if ! $INSTALL_OK; then
-			ERROR_MSG="Failed to install ${MOUNT_WATCH_NAME}"
-			fail "安装失败 (${MOUNT_WATCH_NAME})"
-			return 1
-		fi
-		_log_file "installed: ${PREFIX}/bin/${MOUNT_WATCH_NAME}"
-
-		# ---- 内联 systemd 配置（完整维护逻辑，不委托外部脚本） ----
-		if command -v systemctl &>/dev/null; then
-			log "配置 am-mount-watch systemd 服务（内联）..."
-			_log_file "Setting up am-mount-watch systemd service (inline)"
-
-			# 创建日志目录（world-readable）
-			sudo mkdir -p /var/log/ai-mirror
-			sudo chmod 0755 /var/log/ai-mirror
-
-			# 共享只读视图根（issue 3c0ef406）：只读配置项在此各落 1 条
-			# 全局 ro bind，AI home 内是指向它的符号链接，挂载总量不随实体
-			# 数增长。root:root 0755；mount_watch 缺目录也会自建，这里保证
-			# 首次部署即有且权限归一。
-			sudo mkdir -p "${DATA_DIR}/share"
-			sudo chown root:root "${DATA_DIR}/share"
-			sudo chmod 0755 "${DATA_DIR}/share"
-
-			# 存量超大日志一次性截断（阈值 1GB，防重复触发）。轮转由
-			# /etc/logrotate.d/am-mount-watch 负责，此处只处理历史累积文件。
-			local mw_log="/var/log/ai-mirror/mount-watch.log"
-			if sudo test -f "$mw_log"; then
-				local mw_log_size
-				mw_log_size=$(sudo stat -c %s "$mw_log" 2>/dev/null || echo 0)
-				if [[ "$mw_log_size" =~ ^[0-9]+$ ]] && ((mw_log_size > 1073741824)); then
-					sudo truncate -s 0 "$mw_log"
-					log "已截断超大 mount-watch 日志（${mw_log_size} 字节）"
-					_log_file "truncated ${mw_log} (${mw_log_size} bytes)"
-				fi
-			fi
-
-			# 1) 迁移：旧版本（<= 2026-12-11）是 timer + oneshot 两个 unit，
-			#    中间版本是 Type=simple 常驻进程。旧 timer 必须删除，否则
-			#    与本单元（开机 oneshot）形成重复巡检。
-			local tmr_file="/etc/systemd/system/am-mount-watch.timer"
-			if sudo test -f "$tmr_file"; then
-				sudo systemctl stop am-mount-watch.timer 2>/dev/null || true
-				sudo systemctl disable am-mount-watch.timer 2>/dev/null || true
-				sudo rm -f "$tmr_file"
-				# drop-in 目录（如 99-period-15min.conf）随 timer 一起删除，
-				# 否则残留配置会在任何重新启用 timer 时复活旧调度。
-				sudo rm -rf "${tmr_file}.d"
-				_log_file "systemd: legacy am-mount-watch.timer (+drop-ins) stopped and removed"
-			fi
-
-			# 2) 创建 service 单元文件（Type=oneshot：开机执行一次巡检后退出）
-			local svc_file="/etc/systemd/system/am-mount-watch.service"
-			sudo tee "$svc_file" >/dev/null <<UNIT_EOF
-[Unit]
-Description=am-mount-watch — AI mirror mount health check (single shot at boot)
-Documentation=https://github.com/maxx/ai-mirror
-After=local-fs.target network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-# 2026-12-14 用户指令：删除常驻巡检进程，只在开机检测一次挂载。
-# 每次开机执行一次全量巡检后进程退出：不常驻、不自调度、不设 Restart
-# （oneshot 配 Restart 会对已结束的单元无限重跑）。--all 关闭分片，单次
-# 运行必须覆盖全部 AI 用户，否则未命中的用户永远不被检查。
-ExecStart=${PREFIX}/bin/${MOUNT_WATCH_NAME} --all
-RemainAfterExit=no
-# 宿主过载门禁（load1 > 2xCPU 或内存压力）命中时本轮只记 warning 并退让，
-# 不重试：下一次机会是下次开机（或安装时重跑）。
-# 单轮预算 120s（进程内看门狗），系统层给 300s 兜底。
-TimeoutStartSec=300
-# 维护作业降载（2026-12-11 用户指令：先降载与限额，再修复）：
-# 以最低优先级运行，不与实盘/研究进程抢 CPU 与 IO。
-Nice=10
-IOSchedulingClass=idle
-User=root
-Group=root
-StandardOutput=append:/var/log/ai-mirror/mount-watch.log
-StandardError=append:/var/log/ai-mirror/mount-watch.log
-SyslogIdentifier=am-mount-watch
-
-# mount_watch: minimal privileges.  It runs as root and needs:
-# - Full filesystem access (reads .am_status on BeeGFS FUSE mounts)
-# - CAP_SYS_ADMIN (calls mount/umount to remount stale bind mounts)
-# - Socket access (stat() on FUSE requires communication with FUSE daemon)
-# No hardening options that would block BeeGFS FUSE access.
-
-[Install]
-WantedBy=multi-user.target
-UNIT_EOF
-			local svc_rc=$?
-			# [log-review] warn:降级自error——systemd service 单元写入失败是预期内异常（sudo tee 可能在非 systemd 系统或容器内失败），不影响主程序安装
-			[[ $svc_rc -ne 0 ]] && {
-				warn "创建 am-mount-watch.service 失败"
-				ERROR_MSG="systemd service unit creation failed"
-			}
-
-			# 2b) 日志轮转：append 模式下 systemd 持有写 fd，用 copytruncate
-			# 原地截断，无需重启服务即可轮转。
-			local lr_file="/etc/logrotate.d/am-mount-watch"
-			local lr_rc=0
-			sudo tee "$lr_file" >/dev/null <<LOGROTATE_EOF || lr_rc=$?
-/var/log/ai-mirror/mount-watch.log {
-    daily
-    rotate 7
-    maxsize 200M
-    missingok
-    notifempty
-    compress
-    delaycompress
-    copytruncate
-    su root root
-}
-LOGROTATE_EOF
-			# [log-review] warn:降级自error——logrotate 配置写入失败不影响巡检功能，仅失去自动轮转
-			if [[ $lr_rc -ne 0 ]]; then
-				warn "创建 logrotate 配置失败"
-			else
-				_log_file "installed: ${lr_file}"
-			fi
-
-			# 3) 重载 daemon + 启用并执行一次巡检（安装即 immediate check）
-			if [[ $svc_rc -eq 0 ]]; then
-				# [P004-1] 显式检查 daemon-reload 失败，不再用 || true 掩蔽
-				if sudo systemctl daemon-reload 2>/dev/null; then
-					_log_file "systemd: daemon-reload OK"
-				else
-					# [防御] daemon-reload 可能因非交互 sudo 失败（post-merge hook 场景）
-					# systemd 使用旧配置但 service 文件已更新，需重跑 install.sh 或手动
-					# --restart-systemd 触发 daemon-reload 生效
-					_log_file "systemd: daemon-reload failed (retry via install.sh or --restart-systemd)"
-				fi
-				sudo systemctl enable am-mount-watch.service 2>/dev/null || true
-				# oneshot：restart 会同步跑完一次全量巡检后返回（旧 Type=simple
-				# 常驻进程同时被停掉）；此后只在开机时由 WantedBy 触发一次。
-				if sudo systemctl restart am-mount-watch.service 2>/dev/null; then
-					_log_file "systemd: oneshot service enabled and ran once"
-					ok "am-mount-watch 已安装为开机单次巡检（oneshot，安装后已执行一次）"
-				else
-					# [log-review] warn:降级自error——单次巡检失败可能是宿主过载退让或挂载异常，不影响主程序功能
-					warn "am-mount-watch 单次巡检执行失败，请检查: systemctl status am-mount-watch.service"
-					_log_file "systemd: oneshot service run FAILED"
-				fi
-			else
-				# [log-review] warn:降级自error——systemd 单元文件写入失败后单元可能不完整，但不影响 ai-mirror 主程序功能
-				warn "am-mount-watch systemd 单元文件创建异常，请检查 systemd 状态"
-			fi
-		else
-			# [log-review] warn:降级自error——systemctl 不可用（容器/非 systemd 系统），跳过 systemd 配置不影响主程序安装
-			warn "systemctl 不可用，跳过 systemd 配置"
-		fi
-	fi
+	# 2026-12-14 用户指令：删除所有 watch 相关代码与后台进程。
+	# 旧版本装过 am-mount-watch（timer / 常驻 / oneshot 三种形态）；升级时
+	# 一次性清掉单元、drop-in、binary、logrotate 与日志，不留后台进程。
+	remove_legacy_mount_watch
 
 	_log_file "installed: ${PREFIX}/bin/${WRAPPER_NAME}, ${PREFIX}/bin/${VERSIONED_BIN} -> ${BIN_NAME}"
 
@@ -805,7 +655,7 @@ LOGROTATE_EOF
 #   参数串"（fnmatch 全参串），"sudo ai-mirror-bin cp SRC DST" 带实参不匹配
 #   → 回退密码。故规则不带任何子命令/参数后缀。
 # - 本注释区为引用 heredoc：可自由书写 $、反引号、$(cmd) 等字符，绝不被执行。
-# - env_keep HOME（2026-08-31 issue am/am-mount-watch 缺陷 P1-1）：
+# - env_keep HOME（2026-08-31 issue am 缺陷 P1-1）：
 #   am wrapper 以 sudo --preserve-env=HOME 自我提升；sudoers 默认 env_reset
 #   且无 env_keep HOME 时，sudo 直接拒绝（"sorry, you are not allowed to set
 #   the following environment variables: HOME"）→ am 写操作全挂。此处按
@@ -1055,32 +905,6 @@ SUDOERS
 		sudo groupadd --system ai-mirror 2>/dev/null || true
 	fi
 
-	# 本机部署戳（issue 1268fc31）：记录本节点实际安装的 build 与共享目录，
-	# 供 am-mount-watch 与共享构建戳比对；原子写避免读到半截内容。
-	# 同一份内容再写一份到共享 release 仓的 .git/ 下：/var/lib 是本机目录，
-	# 从任一节点无法看到其他节点是否已收敛；.git/ 属共享簿记位置（不进发布
-	# 工作树），三节点各自的 deploy.<host> 可被任意节点直接读取采样。
-	local _host _installed_stamp
-	_host=$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)
-	_installed_stamp=$(deploy_scope_build_stamp "${PREFIX}/bin/${BIN_NAME}")
-	if [[ -n "$_installed_stamp" ]]; then
-		local _stamp_lines=(
-			"build=${_installed_stamp}"
-			"release_dir=${SCRIPT_DIR}"
-			"build_dir=${BUILD_DIR}"
-			"installed_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-		)
-		local _stamp_target
-		for _stamp_target in \
-			"${DATA_DIR}/deployed.${_host}" \
-			"${SCRIPT_DIR}/.git/deploy.${_host}"; do
-			if ! write_stamp_atomic "$_stamp_target" "${_stamp_lines[@]}"; then
-				# [log-review] warn：部署戳失败只影响多节点收敛判定，不影响本节点运行
-				warn "写入部署戳失败: ${_stamp_target}"
-			fi
-		done
-	fi
-
 	ok "安装 v${VERSION}"
 }
 
@@ -1093,7 +917,7 @@ phase_summary() {
 	# their build sources.  'sudo install' may appear to succeed without
 	# actually updating the file due to caching or concurrent overwrites.
 	_log_file "phase_summary: verifying installed binaries..."
-	local _binaries=("${WRAPPER_NAME}" "${MOUNT_WATCH_NAME}")
+	local _binaries=("${WRAPPER_NAME}")
 	local _b
 	for _b in "${_binaries[@]}"; do
 		if [[ -f "${BUILD_DIR}/bin/${_b}" ]]; then
@@ -1154,176 +978,21 @@ phase_summary() {
 		_log_file "smoke test FAIL: ${BIN_NAME} not found"
 	fi
 
-	# am-mount-watch 是开机 oneshot：正常态是「已启用 + 上次运行成功」，不是常驻 active
-	if command -v systemctl &>/dev/null && [[ -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}" ]]; then
-		local mw_type mw_enabled mw_result
-		mw_type=$(systemctl show -p Type --value am-mount-watch.service 2>/dev/null || true)
-		mw_enabled=$(systemctl is-enabled am-mount-watch.service 2>/dev/null || true)
-		mw_result=$(systemctl show -p Result --value am-mount-watch.service 2>/dev/null || true)
-		if [[ "$mw_type" == "oneshot" && "$mw_enabled" == "enabled" ]] && [[ -z "$mw_result" || "$mw_result" == "success" ]]; then
-			ok "systemd: am-mount-watch 开机单次巡检已启用（oneshot，上次结果 ${mw_result:-pending}）"
-		else
-			# [log-review] warn:降级自error——单元状态异常可能因系统无 systemd 或安装阶段配置失败，不影响主程序功能
-			warn "systemd: am-mount-watch 单元状态异常（type=${mw_type:-unknown} enabled=${mw_enabled:-unknown} result=${mw_result:-unknown}）"
-		fi
-		if systemctl is-active --quiet "am-mount-watch.timer" 2>/dev/null; then
-			# [log-review] warn:降级自error——旧 timer 残留会造成重复巡检，需人工清理，不阻塞安装结论
-			warn "systemd: 旧 am-mount-watch.timer 仍在运行（与开机巡检重复），请清理该单元"
-		fi
-		_log_file "systemd status: type=${mw_type:-unknown} enabled=${mw_enabled:-unknown} result=${mw_result:-unknown}"
-	fi
-
 	_log_file "Full log: ${INSTALL_LOG}"
-
-	# 部署范围自检（节点级）：安装结束即打印本节点产物证据，避免
-	# 「一台成功即宣告全员完成」（issue 6c0d1f62）。
-	# 自检 FAIL 是产物落后结论，不改变安装成功结论，故不向上传递失败。
-	deploy_scope_check | tee -a "${INSTALL_LOG}" || true
 }
 
-# ---- Deployment scope (node-level) ----
-# 背景（issue 6c0d1f62）：三节点共享同一 beegfs release worktree，git pull 只在
-# 真正执行拉取的节点触发 post-merge；install.sh 只写执行节点的 /usr/local/bin、
-# /etc/systemd/system、/etc/logrotate.d。其余节点 worktree 已 up-to-date，不会 pull，
-# 产物永不更新。故部署范围 = 节点级：必须逐节点安装并逐节点自检。
-DEPLOY_SCOPE_MAX_LOG_BYTES=1073741824
-
+# ---- Binary build stamp ----
 # 从二进制 --version 抓 build stamp（configure 时写入的 git short hash）
-deploy_scope_build_stamp() {
+binary_build_stamp() {
 	local bin="$1"
 	"$bin" --version 2>/dev/null | sed -n 's/.*build: \([0-9A-Za-z._-]*\).*/\1/p' | head -1
-}
-
-# 原子写构建戳/部署戳（issue 1268fc31）：tmp 与目标同目录同文件系统，mv 原子
-# 替换；目录不可写时按需 sudo（发布目录与 /var/lib/ai-mirror 均属 root）。
-write_stamp_atomic() {
-	local target="$1"
-	shift
-	local dir
-	dir=$(dirname "$target")
-	if [[ -w "$dir" ]]; then
-		mkdir -p "$dir" || return 1
-		local tmp
-		tmp=$(mktemp "${dir}/.stamp.XXXXXX") || return 1
-		if ! printf '%s\n' "$@" >"$tmp"; then
-			rm -f "$tmp"
-			return 1
-		fi
-		if ! chmod 0644 "$tmp" || ! mv -f "$tmp" "$target"; then
-			rm -f "$tmp"
-			return 1
-		fi
-	else
-		sudo mkdir -p "$dir" || return 1
-		local tmp
-		tmp=$(sudo mktemp "${dir}/.stamp.XXXXXX") || return 1
-		if ! printf '%s\n' "$@" | sudo tee "$tmp" >/dev/null; then
-			sudo rm -f "$tmp"
-			return 1
-		fi
-		if ! sudo chmod 0644 "$tmp" || ! sudo mv -f "$tmp" "$target"; then
-			sudo rm -f "$tmp"
-			return 1
-		fi
-	fi
-}
-
-deploy_scope_human_size() {
-	local bytes="${1:-0}"
-	[[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
-	if ((bytes >= 1073741824)); then
-		awk -v b="$bytes" 'BEGIN{printf "%.1fG", b/1073741824}'
-	elif ((bytes >= 1048576)); then
-		awk -v b="$bytes" 'BEGIN{printf "%.1fM", b/1048576}'
-	else
-		echo "${bytes}B"
-	fi
-}
-
-# 只读采集本节点部署状态：打印 [deploy-scope] 行并设置 DEPLOY_SCOPE_RESULT
-deploy_scope_check() {
-	local node expect_build installed_build drift service_type service_enabled service_result logrotate_state
-	local log_bytes binary_mtime installed_dir
-	local -a reasons=()
-
-	node=$(hostname 2>/dev/null || echo unknown)
-	expect_build=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)
-	installed_dir="${PREFIX}/bin"
-	installed_build=$(deploy_scope_build_stamp "${installed_dir}/${BIN_NAME}")
-	binary_mtime=$(stat -c '%y' "${installed_dir}/${MOUNT_WATCH_NAME}" 2>/dev/null | cut -d. -f1)
-	[[ -n "$binary_mtime" ]] || binary_mtime=missing
-
-	# 与共享构建产物逐字节比对（build-release 在同一 beegfs worktree 内三节点共享）
-	drift=unknown
-	if [[ -f "${BUILD_DIR}/bin/${MOUNT_WATCH_NAME}" && -f "${installed_dir}/${MOUNT_WATCH_NAME}" ]]; then
-		local src_md5 dst_md5
-		src_md5=$(md5sum "${BUILD_DIR}/bin/${MOUNT_WATCH_NAME}" 2>/dev/null | cut -d' ' -f1)
-		dst_md5=$(md5sum "${installed_dir}/${MOUNT_WATCH_NAME}" 2>/dev/null | cut -d' ' -f1)
-		if [[ -n "$src_md5" && "$src_md5" == "$dst_md5" ]]; then
-			drift=no
-		else
-			drift=yes
-		fi
-	fi
-
-	service_type=$(systemctl show am-mount-watch.service -p Type --value 2>/dev/null || true)
-	[[ -n "$service_type" ]] || service_type=unknown
-	# 开机 oneshot：正常态是「已启用且上次运行成功」，不是常驻 active。
-	service_enabled=$(systemctl is-enabled am-mount-watch.service 2>/dev/null || true)
-	[[ -n "$service_enabled" ]] || service_enabled=unknown
-	service_result=$(systemctl show am-mount-watch.service -p Result --value 2>/dev/null || true)
-	[[ -n "$service_result" ]] || service_result=unknown
-
-	logrotate_state=missing
-	[[ -f /etc/logrotate.d/am-mount-watch ]] && logrotate_state=present
-
-	log_bytes=$(stat -c %s /var/log/ai-mirror/mount-watch.log 2>/dev/null || echo 0)
-	[[ "$log_bytes" =~ ^[0-9]+$ ]] || log_bytes=0
-
-	[[ -f "${installed_dir}/${MOUNT_WATCH_NAME}" ]] || reasons+=(binary_missing)
-	[[ "$drift" == "yes" ]] && reasons+=(binary_drift)
-	[[ "$installed_build" == "$expect_build" ]] || reasons+=(build_stamp_mismatch)
-	[[ "$service_type" == "oneshot" ]] || reasons+=(service_unit_stale)
-	[[ "$service_enabled" == "enabled" ]] || reasons+=(service_not_enabled)
-	[[ -z "$service_result" || "$service_result" == "success" ]] || reasons+=(service_last_run_failed)
-	[[ "$logrotate_state" == "present" ]] || reasons+=(logrotate_missing)
-	((log_bytes <= DEPLOY_SCOPE_MAX_LOG_BYTES)) || reasons+=(log_too_large)
-
-	DEPLOY_SCOPE_RESULT=PASS
-	((${#reasons[@]} > 0)) && DEPLOY_SCOPE_RESULT=FAIL
-
-	echo "[deploy-scope] node=${node}"
-	echo "[deploy-scope] expect_build=${expect_build} installed_build=${installed_build:-unknown} binary_drift=${drift}"
-	echo "[deploy-scope] binary=${installed_dir}/${MOUNT_WATCH_NAME} mtime=${binary_mtime}"
-	echo "[deploy-scope] type=${service_type} enabled=${service_enabled} last_result=${service_result} logrotate=${logrotate_state} mount_watch_log=$(deploy_scope_human_size "$log_bytes")"
-	if [[ "$DEPLOY_SCOPE_RESULT" == "PASS" ]]; then
-		echo "[deploy-scope] result=PASS reasons=none"
-		return 0
-	fi
-	local joined
-	joined=$(
-		IFS=,
-		echo "${reasons[*]}"
-	)
-	echo "[deploy-scope] result=FAIL reasons=${joined}"
-	return 1
-}
-
-# 只读自检：无需 sudo。FAIL 退出码 1（不生成安装失败报告）
-phase_self_check() {
-	CURRENT_PHASE="self_check"
-	SUPPRESS_FAIL_REPORT=1
-	mkdir -p "${LOG_DIR}" 2>/dev/null || true
-	deploy_scope_check | tee -a "${LOG_DIR}/deploy-check.$(date +%Y%m%d).log"
-	local rc=${PIPESTATUS[0]}
-	[[ $rc -eq 0 ]]
 }
 
 # 仅部署：复用共享 worktree 的 build-release 产物，不重新编译。
 # 用于共享 release 目录的其余节点逐节点部署（issue 6c0d1f62）。
 phase_deploy_only() {
 	CURRENT_PHASE="deploy_only"
-	local -a artifacts=("${WRAPPER_NAME}" "${BIN_NAME}" "${MOUNT_WATCH_NAME}")
+	local -a artifacts=("${WRAPPER_NAME}" "${BIN_NAME}")
 	local artifact
 	for artifact in "${artifacts[@]}"; do
 		if [[ ! -f "${BUILD_DIR}/bin/${artifact}" ]]; then
@@ -1336,7 +1005,7 @@ phase_deploy_only() {
 	# 防部署陈旧产物：构建 stamp 必须等于当前 HEAD
 	local head_short build_short
 	head_short=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)
-	build_short=$(deploy_scope_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}")
+	build_short=$(binary_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}")
 	if [[ -n "$build_short" && "$build_short" != "$head_short" ]]; then
 		ERROR_MSG="Build artifacts stale: build=${build_short}, HEAD=${head_short}"
 		fail "构建产物落后于 HEAD (build=${build_short}, head=${head_short})，请先执行 bash install.sh --build"
@@ -1346,60 +1015,6 @@ phase_deploy_only() {
 	info "仅部署模式：复用 ${BUILD_DIR}/bin/ 构建产物（不重新编译）"
 	phase_install || return $?
 	phase_summary || return $?
-}
-
-# ---- Phase: Restart systemd ----
-phase_restart_systemd() {
-	CURRENT_PHASE="restart_systemd"
-
-	if ! command -v systemctl &>/dev/null; then
-		# [log-review] warn:降级自error——systemctl 不可用（容器/非 systemd 系统），无法重启 systemd 服务但主程序功能不受影响
-		warn "systemctl 不可用，无法重启 systemd 服务"
-		return 1
-	fi
-
-	if ! sudo test -f /etc/systemd/system/am-mount-watch.service 2>/dev/null; then
-		# [log-review] warn:降级自error——service 文件不存在说明未安装，重启功能不可用但不影响主程序
-		warn "am-mount-watch.service 未安装，请先执行 install.sh"
-		return 1
-	fi
-
-	log "执行一次 am-mount-watch 巡检（oneshot）..."
-	# [P004-1] 显式检查 daemon-reload 失败，不再用 || true 掩蔽
-	if sudo systemctl daemon-reload 2>/dev/null; then
-		_log_file "systemd: daemon-reload OK"
-	else
-		# [log-review] warn:降级自error——daemon-reload 失败不阻断执行流程（service 文件已存在），主程序功能不受影响
-		warn "systemd: daemon-reload 失败（将尝试继续，service 文件可能未生效）"
-		_log_file "systemd: daemon-reload FAILED"
-	fi
-
-	# 旧版本 timer 可能残留（升级路径）：先停掉，避免与本单元重复巡检。
-	if sudo test -f /etc/systemd/system/am-mount-watch.timer || sudo test -d /etc/systemd/system/am-mount-watch.timer.d; then
-		sudo systemctl stop am-mount-watch.timer 2>/dev/null || true
-		sudo systemctl disable am-mount-watch.timer 2>/dev/null || true
-		sudo rm -f /etc/systemd/system/am-mount-watch.timer
-		sudo rm -rf /etc/systemd/system/am-mount-watch.timer.d
-		sudo systemctl daemon-reload 2>/dev/null || true
-		_log_file "systemd: legacy timer (+drop-ins) removed"
-	fi
-
-	if sudo systemctl restart am-mount-watch.service 2>/dev/null; then
-		ok "am-mount-watch 单次巡检已执行（oneshot，不常驻）"
-		_log_file "systemd: oneshot service ran once"
-	else
-		# [log-review] warn:降级自error——单次巡检失败可能是宿主过载退让，不影响主程序
-		warn "am-mount-watch 执行失败，请检查: systemctl status am-mount-watch.service"
-	fi
-
-	local mw_result
-	mw_result=$(systemctl show -p Result --value am-mount-watch.service 2>/dev/null || true)
-	if [[ -z "$mw_result" || "$mw_result" == "success" ]]; then
-		ok "am-mount-watch.service 上次运行结果 success（oneshot）"
-	else
-		# [log-review] warn:降级自error——运行结果非 success 需人工研判，不影响主程序
-		warn "am-mount-watch.service 上次运行结果 ${mw_result}，请检查: systemctl status am-mount-watch.service"
-	fi
 }
 
 # ---- Phase: Clean ----
@@ -1514,35 +1129,7 @@ phase_clean() {
 		fi
 	fi
 
-	# Clean up systemd service if am-mount-watch was installed
-	# (完整维护逻辑：停止→禁用→删除单元文件→重载daemon→删除binary，内联不委托外部脚本)
-	if command -v systemctl &>/dev/null && (sudo test -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}" || sudo test -f /etc/systemd/system/am-mount-watch.service 2>/dev/null || sudo test -f /etc/systemd/system/am-mount-watch.timer 2>/dev/null); then
-		log "停止并移除 am-mount-watch systemd 服务（内联）..."
-		_log_file "Removing am-mount-watch systemd service (inline)"
-		sudo systemctl stop am-mount-watch.timer 2>/dev/null || true
-		sudo systemctl disable am-mount-watch.timer 2>/dev/null || true
-		sudo systemctl stop am-mount-watch.service 2>/dev/null || true
-		sudo systemctl disable am-mount-watch.service 2>/dev/null || true
-		sudo rm -f /etc/systemd/system/am-mount-watch.service
-		sudo rm -f /etc/systemd/system/am-mount-watch.timer
-		sudo rm -rf /etc/systemd/system/am-mount-watch.timer.d
-		sudo rm -rf /etc/systemd/system/am-mount-watch.service.d
-		sudo rm -f /etc/logrotate.d/am-mount-watch
-		# [P004-1] 显式检查 daemon-reload 失败，不再用 || true 掩蔽
-		if sudo systemctl daemon-reload 2>/dev/null; then
-			_log_file "systemd: daemon-reload OK (after cleanup)"
-		else
-			_log_file "systemd: daemon-reload FAILED (after cleanup)"
-		fi
-		_log_file "systemd: oneshot service stopped, disabled, removed (legacy timer too)"
-		sudo rm -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}"
-		log "  Removed am-mount-watch binary + systemd 服务"
-		ok "am-mount-watch systemd 服务已清理"
-	elif [[ -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}" ]]; then
-		# systemctl 不可用，仅删除 binary
-		sudo rm -f "${PREFIX}/bin/${MOUNT_WATCH_NAME}"
-		log "  Removed am-mount-watch binary（systemctl 不可用，跳过 systemd）"
-	fi
+	remove_legacy_mount_watch
 
 	log "Uninstall complete"
 }
@@ -1572,34 +1159,24 @@ main() {
 		phase_install || return $?
 		phase_summary || return $?
 		;;
-	--restart-systemd)
-		CURRENT_PHASE="restart_systemd"
-		phase_setup || return $?
-		phase_restart_systemd || return $?
-		;;
 	--deploy-only)
 		phase_setup || return $?
 		phase_deploy_only || return $?
 		;;
-	--self-check)
-		phase_self_check || return $?
-		;;
 	--help | -h)
-		echo "Usage: bash $0 [--build|--deploy-only|--self-check|--clean|--restart-systemd|--help]"
+		echo "Usage: bash $0 [--build|--deploy-only|--clean|--help]"
 		echo ""
 		echo "  (default)       Build and install (sudo used only when needed)"
 		echo "  --build         Build and verify only, no sudo needed"
 		echo "  --deploy-only   Install from existing ${BUILD_DIR}/bin (no rebuild, sudo needed)"
-		echo "  --self-check    Read-only node deployment check (no sudo, FAIL exit=1)"
 		echo "  --clean         Remove all installed files (sudo needed)"
-		echo "  --restart-systemd  执行一次 am-mount-watch 巡检（oneshot，不常驻）"
 		echo "  --help          Show this help"
 		;;
 	*)
 		CURRENT_PHASE="main"
 		ERROR_MSG="Unknown action: $action"
 		error "Unknown action: $action"
-		echo "Usage: bash $0 [--build|--deploy-only|--self-check|--clean|--help]"
+		echo "Usage: bash $0 [--build|--deploy-only|--clean|--help]"
 		return 1
 		;;
 	esac

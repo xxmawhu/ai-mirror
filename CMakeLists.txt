@@ -56,7 +56,6 @@ set(AI_MIRROR_SOURCES
     src/daemon/health_check.cpp
     src/daemon/auth_monitor.cpp
     src/daemon/mount_cleaner.cpp
-    src/daemon/watch_stats.cpp
     src/utils/shell.cpp
     src/utils/logger.cpp
 )
@@ -80,51 +79,6 @@ target_link_options(ai-mirror-bin PRIVATE
     -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
     -static-libstdc++ -static-libgcc
     -Wl,--gc-sections -Wl,--strip-all
-)
-
-# Mount watch binary — standalone mount health checker & auto-repair
-# Single shot: systemd runs it as Type=oneshot at boot (one full cycle, then
-# exit). No resident process, no self-scheduling.
-add_executable(am-mount-watch
-    src/tools/mount_watch.cpp
-    src/core/config.cpp
-    src/core/deploy_stamp.cpp
-    src/core/graft.cpp
-    src/core/lockdown_dropin.cpp
-    src/core/path_resolver.cpp
-    src/core/shared_home.cpp
-    src/core/copy_file.cpp
-    src/core/user_manager.cpp
-    src/core/ai_user_hash.cpp
-    src/core/ai_user_home.cpp
-    src/core/ai_user_index.cpp
-    src/core/linger.cpp
-    src/core/logind_session.cpp
-    src/security/path_validator.cpp
-    src/daemon/mount_cleaner.cpp
-    src/utils/shell.cpp
-    src/utils/logger.cpp
-)
-target_include_directories(am-mount-watch PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
-)
-target_compile_options(am-mount-watch PRIVATE
-    -Wall -Wextra -Wpedantic -Werror
-    -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2
-    -Wformat -Wformat-security
-    -ffunction-sections -fdata-sections
-)
-target_link_options(am-mount-watch PRIVATE
-    -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
-    -static-libstdc++ -static-libgcc
-    -Wl,--gc-sections -Wl,--strip-all
-)
-target_link_libraries(am-mount-watch PRIVATE
-    spdlog::spdlog
-    toml11::toml11
-    nlohmann_json::nlohmann_json
-    OpenSSL::Crypto
-    pthread
 )
 
 # Wrapper binary (am) - auto sudo elevation
@@ -153,9 +107,6 @@ target_link_libraries(ai-mirror-bin PRIVATE spdlog::spdlog)
 
 add_subdirectory(third_party/nlohmann_json)
 target_link_libraries(ai-mirror-bin PRIVATE nlohmann_json::nlohmann_json)
-
-add_subdirectory(third_party/ftxui)
-target_link_libraries(ai-mirror-bin PRIVATE ftxui::component)
 
 target_link_libraries(ai-mirror-bin PRIVATE pthread)
 

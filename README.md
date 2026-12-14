@@ -131,7 +131,7 @@ cp completions/am-completion.bash ~/.local/share/bash-completion/completions/am
 安装后新终端自动生效，或执行 `source ~/.bashrc` 立即启用。
 
 **补齐功能**：
-- 子命令补齐：`am <tab>` → create, cd, bg, rm, list, status, health, update, watch...
+- 子命令补齐：`am <tab>` → create, cd, rm, list, status, health, update...
 - 参数补齐：`am create <tab>` → 项目目录补齐（基于 `~/.ai-mirror.toml` 的 `allowed_bases`）
 - 用户名补齐：`am rm <tab>` → 动态查询 `am list` 获取 ai-user 名称
 - 选项补齐：`am create -<tab>` → `-h --help`
@@ -354,133 +354,6 @@ am update <project_path>
 
 ---
 
-### `watch` — 实时监控
-
-```bash
-am watch
-```
-
-以 htop 风格实时监控所有 ai-user 的状态。
-
-## 配置文件
-
-默认配置编译在二进制中（mount `~/.bashrc` + `~/.config`，SSH ed25519），无需配置文件即可运行。
-
-用户级配置 `~/.ai-mirror.toml`（首次运行自动创建，用于覆盖默认值）：
-
-```toml
-# [user] 用户创建与路径限制配置
-# allowed_bases: 额外允许创建 ai-user 的路径白名单
-#   - 默认只允许在主用户 $HOME 下创建 ai-user
-#   - HPC 共享存储场景（如 BeeGFS）需要配置此项
-#   - 支持 {user} 占位符，运行时替换为当前用户名
-#   - 白名单路径仍需通过 ownership/权限验证 + SYSTEM_DIRS 黑名单检查
-#
-# 示例：允许在 BeeGFS 共享存储创建 ai-user
-# [user]
-# prefix = "i"
-# allowed_bases = ["/mnt/beegfs_data/usr/{user}", "/scratch/{user}"]
-#
-# 注意：prefix 在编译时已设置默认值，通常无需配置
-
-# [mount] 挂载到每个 ai-user home 目录的文件/目录
-# paths:       只读挂载（ai-user 无法修改）
-# write_paths: 可读可写挂载（以 rw bind mount 挂载）
-# 用途：让 ai-user 继承主用户的 shell 环境、编辑器配置、语言设置等，
-#       避免每个 ai-user 都需要单独配置一遍。
-# 路径支持 ~ 展开为当前主用户的 home 目录。
-# 同一路径同时出现在两个列表时按可写处理。
-[mount]
-paths = [
-    "~/.bashrc",       # Shell 初始化脚本（别名、环境变量、PATH 等）
-    "~/.config",       # 应用配置目录（git、nvim、bash-completion 等）
-    "~/.local/bin",    # 用户自定义脚本/工具目录
-]
-write_paths = []
-
-# copy_files: 复制到 ai-user home 的文件（不挂载）
-# 属主保留主用户 UID，权限无写位：源有执行位为 0555，否则 0444；
-# ai-user 可读、可执行，不能修改内容或权限。目标上的历史 bind 层会先剥离。
-# 适用单文件（.bashrc/.gitconfig 等），目录仍用 paths 挂载。
-# copy_files = [
-#     "~/.bashrc",
-#     "~/.gitconfig",
-# ]
-
-# write_paths 示例：ai-user 需要写入的共享目录（挂载后可读可写）
-# 注意：am 只改变挂载模式，不修改源目录属主与权限；
-#       源目录本身须对 ai-user 可写（如 owner 为 ai-user，或 group/other 有 w）。
-# write_paths = [
-#     "~/.cache/ai-shared",
-#     "~/data/ai-work",
-# ]
-
-# [ssh] SSH 密钥与身份切换配置
-# ai-mirror 通过 SSH 密钥实现主用户到 ai-user 的免密身份切换，
-# 而非 su/sudo，从而完全避免 ai-user 获取任何提权路径。
-#
-# key_path: 主用户登录 ai-user 时使用的密钥对（私钥 + 公钥）
-#           此密钥对由 ai-mirror 自动生成并管理。
-#           主用户执行 `am cd <project_path>` 时，
-#           底层使用此密钥 SSH 到 ai-user@localhost。
-#           不配置时自动检测：id_ed25519 > id_rsa > id_ecdsa > ai-mirror
-#
-# ai_default_key: ai-user 的身份密钥（identity key）
-#                 典型场景：让 ai-user 能以自己的身份读取远程 Git 仓库
-#                 （GitLab、GitHub 等），而不需要主用户的完整 SSH 权限。
-#                 ai-mirror 会复制此密钥到 ai-user ~/.ssh/，并自动检测格式
-#                 （ed25519/rsa/ecdsa），重命名为 SSH 默认文件名（id_ed25519/id_rsa/id_ecdsa）。
-#                 支持配置公钥路径（.pub）或私钥路径，两者都会被复制。
-#                 注意：此密钥作为 ai-user 的身份密钥，不会添加到 authorized_keys。
-#
-# key_type: 密钥算法，推荐 ed25519（更短、更安全、更快）
-[ssh]
-key_type = "ed25519"
-# key_path = "~/.ssh/ai-mirror"  # 可选，不配置则自动检测现有 SSH key
-ai_default_key = "~/.ssh/id_ed25519.pub"
-
-# [ai-user] ai-user 补充组配置
-# groups: 将 ai-user 加入指定的系统补充组列表
-#   安全规则：
-#   1. "ai-mirror" 组始终被拒绝（ai-user 不能加入 ai-mirror 组）
-#   2. 主用户不在的组会被拒绝（防止权限提升）
-#   3. 系统中不存在的组会跳过并警告
-#   4. ai-user 已在的组不会重复添加
-#
-# 默认值: ["docker"] — 让 ai-user 可以使用 Docker
-# `am update` 会自动检查并补充缺失的组成员身份
-#
-# 示例：自定义组列表
-# [ai-user]
-# groups = ["docker", "render"]
-```
-
-## 架构
-
-```
-src/
-├── main.cpp              # CLI 入口
-├── cli/
-│   ├── parser.cpp        # CLI11 命令解析
-│   └── commands.cpp      # 命令分发
-├── core/
-│   ├── user_manager.cpp  # Linux 用户管理
-│   ├── graft.cpp         # Bind Mount 管理
-│   ├── ssh_manager.cpp   # SSH 密钥管理
-│   ├── path_resolver.cpp # 路径安全检查
-│   └── config.cpp        # TOML 配置解析
-├── daemon/
-│   ├── health_check.cpp  # 心跳检测
-│   ├── auth_monitor.cpp  # auth.log 监控
-│   └── mount_cleaner.cpp # 挂载清理
-├── security/
-│   ├── path_validator.cpp # 路径包含性检查
-│   └── audit.cpp          # 安全审计
-└── utils/
-    ├── shell.cpp          # Shell 工具函数
-    └── logger.cpp         # 日志
-```
-
 ### 依赖 (FetchContent 自动获取)
 
 | 库 | 版本 | 用途 |
@@ -489,7 +362,6 @@ src/
 | toml11 | v4.2.0 | TOML 配置 |
 | spdlog | v1.15.0 | 日志 |
 | nlohmann_json | v3.11.3 | JSON 处理 |
-| FTXUI | v6.1.9 | watch TUI 渲染 |
 
 ## 安全设计
 
@@ -541,7 +413,7 @@ PIE、Full RELRO、Stack Protector、FORTIFY_SOURCE、NX
 
 AI 用户需要后台任务时，唯一合法的通道是主用户通过受控部署流程（systemd 系统服务、cron、CI/CD）启动，而不是 AI 自己拉起一个用户级服务管理器。**AI 的职责是生成代码与产出，不是管理操作系统服务生命周期。**
 
-ai-mirror 在 `am update`（`do_configure`）与 `am-mount-watch` 双重路径上强制执行此禁令：
+ai-mirror 在 `am update`（`do_configure`）路径上强制执行此禁令：
 
 - 通过 per-instance drop-in 将 `user@<UID>.service` 的 `ExecStart` 覆盖为 `/bin/false`，使 systemd 用户实例**根本无法启动**
 - 通过 `pkill -9 -u <UID> -f 'systemd --user'` 即时终止任何已存在的实例（直接 `kill()` 系统调用，不受 polkit 交互认证限制）

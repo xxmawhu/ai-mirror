@@ -1,5 +1,5 @@
 // DESIGN BACKGROUND
-// am-mount-watch 与 do_configure 每次运行都对每个 AI 用户调用
+// do_configure 每次运行都对每个 AI 用户调用
 // `loginctl disable-linger <user>`，以持续压制 linger 自启。本机
 // 547 个 AI 用户中实际只有 1 个 linger 标记文件，绝大多数调用是空转。
 // logind 不可用时单次 D-Bus 调用会等满 service_start_timeout=25000ms
@@ -16,7 +16,7 @@
 // EVIDENCE
 // 节点 98.7（2026-11-28）：`/var/lib/systemd/linger` 仅 maxx 一个
 // 0 字节文件；`loginctl show-user maxx` rc=1 耗时 25.019s；
-// mount-watch.log 中相邻 starting→finished 为 39m50s/41m24s/42m48s。
+// 巡检日志中相邻 starting→finished 为 39m50s/41m24s/42m48s。
 // tests/unit/test_linger_state.cpp 覆盖存在/缺失/非法用户名/错误目录。
 
 #include "ai_mirror/core/linger.hpp"

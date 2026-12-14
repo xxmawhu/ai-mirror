@@ -107,7 +107,7 @@ static std::string make_state_content(const UserInfo &info,
                                       const std::string &main_user) {
   // Build JSON fresh without timestamp — PoW (md5 nonce) was removed because
   // it had no security value and caused am update to reject valid files when
-  // the md5 prefix didn't match (e.g., after am-mount-watch rewrote the file).
+  // the md5 prefix didn't match (e.g., after a concurrent rewrite).
   nlohmann::ordered_json j;
   j["username"] = info.username;
   j["uid"] = info.uid;
@@ -236,7 +236,7 @@ static bool write_state_file(const fs::path &home_dir, const UserInfo &info,
   }
 
   // State file stays root:root (0644, world-readable).
-  // All writers (am via sudo, am-mount-watch as root systemd) run as root.
+  // All writers (am via sudo) run as root.
   // AI user never needs to write .am_status directly — all access is through
   // `am` CLI which elevates via sudo.  Keeping ownership root prevents
   // tampering by AI user.
@@ -1382,7 +1382,7 @@ bool UserManager::update_state_mounts(const std::string &username,
       auto sit = mountinfo_source.find(mi.target);
       if (sit != mountinfo_source.end()) {
         mi.source = sit->second; // real source path
-        // Keep fstype for serialization so mount_watch can identify
+        // Keep fstype for serialization so mount health checks can identify
         // virtual filesystems; make_mounts_json already includes
         // source_stat when source is a real path (starts with '/').
         // No longer cleared — was previously cleared to let

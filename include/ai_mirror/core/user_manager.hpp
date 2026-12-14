@@ -10,8 +10,8 @@ namespace fs = std::filesystem;
 
 namespace ai_mirror::core {
 
-/// stat(2) info for a mount source path, persisted so mount_watch can detect
-/// source changes without re-stating remote filesystems.
+/// stat(2) info for a mount source path, persisted so mount health checks can
+/// detect source changes without re-stating remote filesystems.
 struct MountStatInfo {
   ino_t ino = 0;
   dev_t dev = 0;

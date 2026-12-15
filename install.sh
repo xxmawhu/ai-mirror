@@ -32,10 +32,6 @@ CONFIG_DIR="${AI_MIRROR_CONFIG_DIR:-/etc/ai-mirror}"
 DATA_DIR="${AI_MIRROR_DATA_DIR:-/var/lib/ai-mirror}"
 BIN_NAME="ai-mirror-bin"
 WRAPPER_NAME="am"
-# 一次性维护工具：清理遗留 share/.config 共享视图并修复存量 AI home。
-# 独立程序（scripts/fix-share-config.sh），不依赖 am，部署为 root:root 0755，
-# 安装阶段经 sudoers 精确路径规则免密执行。
-MIGRATE_TOOL="am-fix-share-config"
 
 # ---- Error Tracking ----
 CURRENT_PHASE="init"
@@ -566,25 +562,6 @@ phase_install() {
 
 	_log_file "installed: ${PREFIX}/bin/${WRAPPER_NAME}, ${PREFIX}/bin/${VERSIONED_BIN} -> ${BIN_NAME}"
 
-	# 一次性维护工具（独立程序，非 am 子命令）：存量 .config 共享视图迁移。
-	# 与 am 版本解耦——维护期即使 am 未升级也能修复现场；root:root 0755，
-	# 只有安装者经 sudoers 精确路径规则可免密执行。
-	local migrate_src="${SCRIPT_DIR}/scripts/fix-share-config.sh"
-	if [[ -f "$migrate_src" ]]; then
-		sudo rm -f "${PREFIX}/bin/${MIGRATE_TOOL}" 2>/dev/null
-		sudo cp "$migrate_src" "${PREFIX}/bin/${MIGRATE_TOOL}" 2>/dev/null
-		sudo chmod 0755 "${PREFIX}/bin/${MIGRATE_TOOL}" 2>/dev/null
-		if [[ ! -x "${PREFIX}/bin/${MIGRATE_TOOL}" ]]; then
-			ERROR_MSG="Failed to install ${PREFIX}/bin/${MIGRATE_TOOL}"
-			fail "安装失败 (${MIGRATE_TOOL})"
-			return 1
-		fi
-		_log_file "installed: ${PREFIX}/bin/${MIGRATE_TOOL} (share/.config 存量迁移工具)"
-	else
-		# [log-review] warn:降级自 error——缺迁移脚本不影响 am 部署，但存量共享视图未清理
-		warn "迁移脚本缺失，跳过 ${MIGRATE_TOOL} 部署（${migrate_src}）"
-	fi
-
 	cleanup_old_versions "${PREFIX}/bin" "${BIN_NAME}" "${VERSION}"
 
 	# Remove old am.sh from /etc/profile.d/ if present (legacy cleanup)
@@ -763,14 +740,12 @@ SUDOERS
 		# shellcheck disable=SC2154 # SUDO_USER 为 sudo 传入环境变量
 		# 引用 heredoc + 规则行变量拼接（2026-08-31 事故修复，同 zzz-ai-mirror）
 		local _inst_rule
-		_inst_rule="${SUDO_USER} ALL=(root) NOPASSWD: /usr/bin/install *, /usr/bin/rm *, /bin/rm *, /usr/bin/cp *, /bin/cp *, /usr/bin/chmod *, /bin/chmod *, /usr/bin/chown *, /bin/chown *, /usr/bin/ln *, /bin/ln *, /usr/bin/tee *, /usr/bin/mkdir *, /bin/mkdir *, /usr/bin/mv *, /bin/mv *, /usr/bin/rmdir *, /bin/rmdir *, /usr/bin/grep *, /bin/grep *, /usr/bin/sed *, /bin/sed *, /usr/bin/ls *, /bin/ls *, /usr/bin/test *, /bin/test *, /usr/bin/mktemp *, /usr/sbin/visudo *, /usr/bin/systemctl *, /usr/bin/apt-get *, /usr/sbin/groupadd *, ${PREFIX}/bin/${MIGRATE_TOOL}"
+		_inst_rule="${SUDO_USER} ALL=(root) NOPASSWD: /usr/bin/install *, /usr/bin/rm *, /bin/rm *, /usr/bin/cp *, /bin/cp *, /usr/bin/chmod *, /bin/chmod *, /usr/bin/chown *, /bin/chown *, /usr/bin/ln *, /bin/ln *, /usr/bin/tee *, /usr/bin/mkdir *, /bin/mkdir *, /usr/bin/mv *, /bin/mv *, /usr/bin/rmdir *, /bin/rmdir *, /usr/bin/grep *, /bin/grep *, /usr/bin/sed *, /bin/sed *, /usr/bin/ls *, /bin/ls *, /usr/bin/test *, /bin/test *, /usr/bin/mktemp *, /usr/sbin/visudo *, /usr/bin/systemctl *, /usr/bin/apt-get *, /usr/sbin/groupadd *"
 		local _inst_rules
 		_inst_rules=$(
 			cat <<'SUDOERS'
 # ai-mirror installer 免密（单用户：安装者本人；勿改 %ai-mirror 组级，防 AI 用户能力扩张）
 # 命令 = install.sh + ensure-user-sudoers.sh 全部 sudo 调用；清单维护见 docs/install-sudo-permissions.md
-# 末项 am-fix-share-config 为 root:root 0755 的独立迁移工具（精确路径、无通配），
-# 安装后用于自动清理遗留 share/.config 共享视图。
 SUDOERS
 		)
 		# 命令替换剥离尾部换行 → 变量累加显式补 \n（防规则行粘连进注释）
@@ -1005,58 +980,6 @@ phase_summary() {
 	_log_file "Full log: ${INSTALL_LOG}"
 }
 
-# ---- Phase: migrate legacy share/.config ----
-# 旧版本把主用户 ~/.config 以全局共享视图 + 软链接暴露在
-# ${DATA_DIR}/share/.config（root:root 0755 共享根下，本机任意用户可读，
-# 含主用户 API key 等凭据）。现行口径为逐实体只读 bind（memory/root.md §2）。
-# 本阶段调用独立迁移程序 ${PREFIX}/bin/am-fix-share-config：逐 home 把旧软
-# 链接替换为只读 bind、纠正 copy_files 属主，全部迁完后摘除遗留全局挂载。
-# 脚本不依赖 am（自行 mount/umount/chown），故无需先部署新版本 am。
-# 无遗留时只扫一遍软链接即返回。
-phase_migrate_share_config() {
-	CURRENT_PHASE="migrate_share_config"
-	local share_config="${DATA_DIR}/share/.config"
-	local tool="${PREFIX}/bin/${MIGRATE_TOOL}"
-	local legacy=0 link
-	if mountpoint -q "$share_config" 2>/dev/null; then
-		legacy=1
-	fi
-	if [[ $legacy -eq 0 ]]; then
-		for link in /home/ai_*/.config; do
-			[[ -L "$link" ]] || continue
-			if [[ "$(readlink -f -- "$link" 2>/dev/null || true)" == "$share_config" ]]; then
-				legacy=1
-				break
-			fi
-		done
-	fi
-	if [[ $legacy -eq 0 ]]; then
-		_log_file "migrate_share_config: no legacy share config (skip)"
-		return 0
-	fi
-
-	if [[ ! -x "$tool" ]]; then
-		ERROR_MSG="Missing ${tool}"
-		# [log-review] warn:降级自 error——二进制已安装完成，迁移工具缺失不阻塞安装流程，但遗留共享视图仍向本机所有用户暴露主用户凭据，下一次部署必须修复
-		warn "存量 .config 迁移工具缺失（${tool}），遗留共享视图未清理"
-		return 1
-	fi
-
-	info "存量 .config 迁移：清理共享视图并修复既有账户（${tool}）"
-	# 重定向刻意由调用者（安装者）执行：install.log 归属安装者，root 只负责迁移本身。
-	local rc=0
-	# shellcheck disable=SC2024
-	sudo -n "$tool" >>"$INSTALL_LOG" 2>&1 || rc=$?
-	if [[ $rc -eq 0 ]]; then
-		ok "存量 .config 迁移完成（共享视图已清理，账户已修复）"
-		return 0
-	fi
-	ERROR_MSG="legacy share/.config migration incomplete (exit=${rc})"
-	# [log-review] warn:降级自 error——安装产物已就绪，迁移未完成不阻塞本次部署，但遗留共享视图继续暴露凭据，需按日志重试
-	warn "存量 .config 迁移未完成（exit=${rc}），详见 ${LOG_DIR}/fix-share-config.*.log"
-	return 1
-}
-
 # ---- Binary build stamp ----
 # 从二进制 --version 抓 build stamp（configure 时写入的 git short hash）
 binary_build_stamp() {
@@ -1127,15 +1050,6 @@ phase_clean() {
 			fi
 			log "  Removed $(basename "$f")"
 		done
-	fi
-
-	# Remove the standalone share/.config migration tool
-	if sudo test -f "${PREFIX}/bin/${MIGRATE_TOOL}"; then
-		if ! sudo rm -f "${PREFIX}/bin/${MIGRATE_TOOL}"; then
-			ERROR_MSG="Failed to remove ${PREFIX}/bin/${MIGRATE_TOOL}"
-			return 1
-		fi
-		log "  Removed ${PREFIX}/bin/${MIGRATE_TOOL}"
 	fi
 
 	# Remove legacy am.sh if present
@@ -1243,12 +1157,10 @@ main() {
 		phase_verify || return $?
 		phase_install || return $?
 		phase_summary || return $?
-		phase_migrate_share_config || return $?
 		;;
 	--deploy-only)
 		phase_setup || return $?
 		phase_deploy_only || return $?
-		phase_migrate_share_config || return $?
 		;;
 	--help | -h)
 		echo "Usage: bash $0 [--build|--deploy-only|--clean|--help]"

@@ -25,7 +25,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="${SCRIPT_DIR}/build-release"
 LOG_DIR="${SCRIPT_DIR}/log"
-INSTALL_LOG="${LOG_DIR}/install.log"
+# 共享 release worktree 下各节点会同时写日志，必须按节点分文件避免相互覆盖。
+HOST_NAME="$(uname -n)"
+INSTALL_LOG="${LOG_DIR}/install.${HOST_NAME}.log"
 
 PREFIX="${AI_MIRROR_PREFIX:-/usr/local}"
 CONFIG_DIR="${AI_MIRROR_CONFIG_DIR:-/etc/ai-mirror}"
@@ -76,7 +78,7 @@ generate_fail_report() {
 	[[ $exit_code -eq 0 ]] && return 0
 	local report_ts
 	report_ts=$(date '+%Y%m%d-%H%M%S')
-	local report_file="${LOG_DIR}/install-fail-${report_ts}.md"
+	local report_file="${LOG_DIR}/install-fail.${HOST_NAME}-${report_ts}.md"
 
 	mkdir -p "${LOG_DIR}" 2>/dev/null || true
 
@@ -96,7 +98,7 @@ generate_fail_report() {
 - **Date**: $(date '+%Y-%m-%d %H:%M:%S')
 - **Exit Code**: ${exit_code}
 - **Failed Phase**: ${CURRENT_PHASE}
-- **Error Message**: ${ERROR_MSG:-unknown (check install.log for details)}
+- **Error Message**: ${ERROR_MSG:-unknown (check ${INSTALL_LOG} for details)}
 
 ## System Information
 
@@ -140,14 +142,14 @@ generate_fail_report() {
 ## Install Log (last 50 lines)
 
 \`\`\`
-$(tail -50 "${INSTALL_LOG}" 2>/dev/null || echo 'install.log not available')
+$(tail -50 "${INSTALL_LOG}" 2>/dev/null || echo "${INSTALL_LOG} not available")
 \`\`\`
 
 ## Actions
 
 1. Review the error message and failed phase above
-2. Check install.log for full details: \`${INSTALL_LOG}\`
-3. Fix the issue and re-run: \`bash install.sh\`
+2. Check install log for full details: \`${INSTALL_LOG}\`
+3. Fix the issue and re-run on this node: \`bash install.sh\`
 REPORT_EOF
 	)
 
@@ -176,8 +178,10 @@ phase_setup() {
 	: >"$INSTALL_LOG" 2>/dev/null || true
 
 	info "ai-mirror installer v0.1.0 (log: ${INSTALL_LOG})"
-	_log_file "Install started at $(date)"
-	_log_file "PREFIX=${PREFIX} CONFIG_DIR=${CONFIG_DIR} DATA_DIR=${DATA_DIR}"
+	local head_short
+	head_short=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)
+	_log_file "Install started at $(date -u '+%Y-%m-%dT%H:%M:%SZ') host=${HOST_NAME} head=${head_short}"
+	_log_file "PREFIX=${PREFIX} CONFIG_DIR=${CONFIG_DIR} DATA_DIR=${DATA_DIR} host=${HOST_NAME}"
 }
 
 # ---- Phase: Install system deps ----
@@ -275,6 +279,9 @@ phase_build() {
 	# [防御] build dir 创建失败时静默降级（Permission denied）
 	mkdir -p "${BUILD_DIR}" 2>/dev/null || true
 
+	local head_short
+	head_short=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)
+
 	# Check CMakeLists.txt content hash for reliable change detection
 	# (timestamp -nt fails when git pull or cp -p preserves timestamps)
 	local cmake_hash_file="${BUILD_DIR}/.cmake-lists-hash"
@@ -308,7 +315,15 @@ phase_build() {
 			need_configure=true
 		fi
 	fi
-	_log_file "need_configure=$need_configure"
+	# 构建戳必须对应当前 HEAD：仅改非源码文件（如 install.sh/文档）时
+	# 源码 mtime 不触发 reconfigure，version.hpp 会残留旧 commit 戳。
+	local existing_stamp
+	existing_stamp=$(binary_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null || true)
+	if [[ -n "$existing_stamp" && "$head_short" != "unknown" && "$existing_stamp" != "$head_short" ]]; then
+		_log_file "build stamp drift: build=${existing_stamp} head=${head_short}"
+		need_configure=true
+	fi
+	_log_file "need_configure=$need_configure host=${HOST_NAME} head=${head_short}"
 
 	if $need_configure; then
 		local -a configure_args=(
@@ -362,6 +377,11 @@ phase_build() {
 		} >&2
 		return 1
 	fi
+
+	local build_stamp build_sha256
+	build_stamp=$(binary_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null || true)
+	build_sha256=$(sha256sum "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null | cut -d' ' -f1 || true)
+	_log_file "build_result host=${HOST_NAME} head=${head_short} build=${build_stamp:-unknown} sha256=${build_sha256:-unknown}"
 
 	ok "构建"
 }
@@ -549,12 +569,16 @@ phase_install() {
 	fi
 	cd "${SCRIPT_DIR}"
 
+	local installed_stamp installed_sha256
+	installed_stamp=$(binary_build_stamp "${PREFIX}/bin/${BIN_NAME}" 2>/dev/null || true)
+	installed_sha256=$(sha256sum "${PREFIX}/bin/${BIN_NAME}" 2>/dev/null | cut -d' ' -f1 || true)
+
 	# 2026-12-14 用户指令：删除所有 watch 相关代码与后台进程。
 	# 旧版本装过 am-mount-watch（timer / 常驻 / oneshot 三种形态）；升级时
 	# 一次性清掉单元、drop-in、binary、logrotate 与日志，不留后台进程。
 	remove_legacy_mount_watch
 
-	_log_file "installed: ${PREFIX}/bin/${WRAPPER_NAME}, ${PREFIX}/bin/${VERSIONED_BIN} -> ${BIN_NAME}"
+	_log_file "installed: host=${HOST_NAME} ${PREFIX}/bin/${WRAPPER_NAME}, ${PREFIX}/bin/${VERSIONED_BIN} -> ${BIN_NAME} build=${installed_stamp:-unknown} sha256=${installed_sha256:-unknown}"
 
 	cleanup_old_versions "${PREFIX}/bin" "${BIN_NAME}" "${VERSION}"
 
@@ -901,76 +925,111 @@ SUDOERS
 	ok "安装 v${VERSION}"
 }
 
+# 校验单个已安装产物；不一致时按 BeeGFS 兼容方式重装一次，仍不一致返回 1。
+verify_or_reinstall_artifact() {
+	local name="$1"
+	local src="$2"
+	local dst="$3"
+	local src_chk dst_chk
+	src_chk=$(sha256sum "$src" 2>/dev/null | cut -d' ' -f1 || true)
+	dst_chk=$(sha256sum "$dst" 2>/dev/null | cut -d' ' -f1 || true)
+	if [[ -z "$src_chk" ]]; then
+		_log_file "phase_summary: ${name} source checksum unavailable: ${src}"
+		return 1
+	fi
+	if [[ "$src_chk" != "$dst_chk" ]]; then
+		_log_file "phase_summary: ${name} checksum mismatch (src=${src_chk} dst=${dst_chk:-missing}), reinstalling..."
+		# [P004-2] BeeGFS 上 sudo cp 可能静默失败 → 显式 rm+cp+chmod+sync
+		sudo rm -f "$dst" 2>/dev/null
+		sudo cp "$src" "$dst" 2>/dev/null
+		sudo chmod 0755 "$dst" 2>/dev/null
+		sync 2>/dev/null || true
+		dst_chk=$(sha256sum "$dst" 2>/dev/null | cut -d' ' -f1 || true)
+	fi
+	if [[ "$src_chk" != "$dst_chk" ]]; then
+		_log_file "phase_summary: ${name} checksum verify FAIL (src=${src_chk} dst=${dst_chk:-missing})"
+		return 1
+	fi
+	_log_file "phase_summary: ${name} checksum verify PASS sha256=${src_chk}"
+	return 0
+}
+
 # ---- Phase: Summary ----
 phase_summary() {
+	CURRENT_PHASE="summary"
 	local VERSION
 	VERSION=$(get_version)
+
+	local head_short build_stamp build_sha256 expected_version_line
+	head_short=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)
+	build_stamp=$(binary_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null || true)
+	build_sha256=$(sha256sum "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null | cut -d' ' -f1 || true)
+	expected_version_line=$("${BUILD_DIR}/bin/${BIN_NAME}" --version 2>&1 | head -1) || expected_version_line=""
+	_log_file "verify_start host=${HOST_NAME} version=${VERSION} head=${head_short} build=${build_stamp:-unknown} expected_sha256=${build_sha256:-unknown}"
+
+	# 构建产物必须存在且对应当前 HEAD；禁止把旧构建当作本次部署成功。
+	if [[ -z "$build_stamp" || -z "$build_sha256" ]]; then
+		ERROR_MSG="Missing build artifact: ${BUILD_DIR}/bin/${BIN_NAME}"
+		fail "验证失败 (缺少构建产物 ${BIN_NAME})"
+		_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=missing_artifact version=${VERSION} head=${head_short}"
+		return 1
+	fi
+	if [[ "$head_short" != "unknown" && "$build_stamp" != "$head_short" ]]; then
+		ERROR_MSG="Build artifact stale: build=${build_stamp}, HEAD=${head_short}"
+		fail "验证失败 (构建产物 stamp=${build_stamp} 落后于 HEAD=${head_short})"
+		_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=build_stamp_stale version=${VERSION} head=${head_short} build=${build_stamp}"
+		return 1
+	fi
 
 	# Final binary integrity check: verify ALL installed binaries match
 	# their build sources.  'sudo install' may appear to succeed without
 	# actually updating the file due to caching or concurrent overwrites.
 	_log_file "phase_summary: verifying installed binaries..."
-	local _binaries=("${WRAPPER_NAME}")
-	local _b
-	for _b in "${_binaries[@]}"; do
-		if [[ -f "${BUILD_DIR}/bin/${_b}" ]]; then
-			local _src_chk
-			_src_chk=$(md5sum "${BUILD_DIR}/bin/${_b}" 2>/dev/null | cut -d' ' -f1)
-			local _dst_chk
-			_dst_chk=$(md5sum "${PREFIX}/bin/${_b}" 2>/dev/null | cut -d' ' -f1)
-			if [[ "$_src_chk" != "$_dst_chk" ]]; then
-				_log_file "phase_summary: ${_b} checksum mismatch (src=${_src_chk} dst=${_dst_chk}), reinstalling..."
-				# [P004-2] BeeGFS 上 sudo install 可能静默失败 → 显式 rm+cp+chmod+sync
-				sudo rm -f "${PREFIX}/bin/${_b}" 2>/dev/null
-				sudo cp "${BUILD_DIR}/bin/${_b}" "${PREFIX}/bin/${_b}" 2>/dev/null
-				sudo chmod 0755 "${PREFIX}/bin/${_b}" 2>/dev/null
-				sync 2>/dev/null || true
-				_dst_chk=$(md5sum "${PREFIX}/bin/${_b}" 2>/dev/null | cut -d' ' -f1)
-				if [[ "$_src_chk" == "$_dst_chk" ]]; then
-					_log_file "phase_summary: ${_b} reinstall OK (checksum match)"
-				else
-					warn "${_b} 安装后校验不一致 (src=${_src_chk} dst=${_dst_chk})"
-				fi
-			fi
-		fi
-	done
-	# Also verify the versioned ai-mirror-bin (symlink target)
 	local _versioned_bin="${BIN_NAME}.${VERSION}"
-	if [[ -f "${BUILD_DIR}/bin/${BIN_NAME}" && -f "${PREFIX}/bin/${_versioned_bin}" ]]; then
-		local _src_chk _dst_chk
-		_src_chk=$(md5sum "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null | cut -d' ' -f1)
-		_dst_chk=$(md5sum "${PREFIX}/bin/${_versioned_bin}" 2>/dev/null | cut -d' ' -f1)
-		if [[ "$_src_chk" != "$_dst_chk" ]]; then
-			_log_file "phase_summary: ${_versioned_bin} checksum mismatch, reinstalling..."
-			# [P004-2] BeeGFS 上 sudo install 可能静默失败 → 显式 rm+cp+chmod+sync
-			sudo rm -f "${PREFIX}/bin/${_versioned_bin}" 2>/dev/null
-			sudo cp "${BUILD_DIR}/bin/${BIN_NAME}" "${PREFIX}/bin/${_versioned_bin}" 2>/dev/null
-			sudo chmod 0755 "${PREFIX}/bin/${_versioned_bin}" 2>/dev/null
-			sync 2>/dev/null || true
-		fi
+	if ! verify_or_reinstall_artifact "${WRAPPER_NAME}" "${BUILD_DIR}/bin/${WRAPPER_NAME}" "${PREFIX}/bin/${WRAPPER_NAME}"; then
+		ERROR_MSG="Installed wrapper checksum mismatch: ${PREFIX}/bin/${WRAPPER_NAME}"
+		fail "验证失败 (${WRAPPER_NAME} 安装后校验不一致)"
+		_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=wrapper_checksum version=${VERSION} head=${head_short} build=${build_stamp}"
+		return 1
+	fi
+	if ! verify_or_reinstall_artifact "${_versioned_bin}" "${BUILD_DIR}/bin/${BIN_NAME}" "${PREFIX}/bin/${_versioned_bin}"; then
+		ERROR_MSG="Installed binary checksum mismatch: ${PREFIX}/bin/${_versioned_bin}"
+		fail "验证失败 (${_versioned_bin} 安装后校验不一致)"
+		_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=binary_checksum version=${VERSION} head=${head_short} build=${build_stamp}"
+		return 1
 	fi
 
+	local link_target
+	link_target=$(readlink "${PREFIX}/bin/${BIN_NAME}" 2>/dev/null || true)
+	if [[ "$link_target" != "$_versioned_bin" ]]; then
+		ERROR_MSG="Unexpected symlink target: ${PREFIX}/bin/${BIN_NAME} -> ${link_target:-missing}, expected ${_versioned_bin}"
+		fail "验证失败 (${BIN_NAME} 软链指向异常: ${link_target:-missing})"
+		_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=symlink_target version=${VERSION} head=${head_short} build=${build_stamp} target=${link_target:-missing}"
+		return 1
+	fi
+
+	# [P004-3] 部署后 smoke test：版本行必须与构建产物完全一致（含 build stamp），
+	# 仅比较语义版本 0.1.0 会让旧 commit 的二进制误判 PASS。
+	if [[ ! -x "${PREFIX}/bin/${BIN_NAME}" ]]; then
+		ERROR_MSG="Installed binary not executable: ${PREFIX}/bin/${BIN_NAME}"
+		fail "验证失败 (${PREFIX}/bin/${BIN_NAME} 不可执行)"
+		_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=binary_missing version=${VERSION} head=${head_short} build=${build_stamp}"
+		return 1
+	fi
+	local _smoke_out
+	_smoke_out=$("${PREFIX}/bin/${BIN_NAME}" --version 2>&1 | head -1) || true
+	if [[ -z "$_smoke_out" || "$_smoke_out" != "$expected_version_line" ]]; then
+		ERROR_MSG="Smoke test failed: expected '${expected_version_line}', got '${_smoke_out:-empty}'"
+		fail "smoke test 失败 (期望 '${expected_version_line}', 实际 '${_smoke_out:-无输出}')"
+		_log_file "smoke test FAIL: host=${HOST_NAME} expected=${expected_version_line} got=${_smoke_out:-empty}"
+		_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=smoke_mismatch version=${VERSION} head=${head_short} build=${build_stamp}"
+		return 1
+	fi
+
+	ok "smoke test: ${BIN_NAME} 版本匹配 (${_smoke_out})"
+	_log_file "smoke test PASS: host=${HOST_NAME} version_line=${_smoke_out} build=${build_stamp} sha256=${build_sha256}"
 	ok "安装完成 v${VERSION}: ${PREFIX}/bin/${WRAPPER_NAME}  (source ~/.bashrc 生效)"
-
-	# [P004-3] 部署后 smoke test：验证版本号与基本命令可用
-	# 直接调用真实 binary（绕开 wrapper 的 sudo 提升），用 --version 返回码验证部署产物。
-	if [[ -x "${PREFIX}/bin/${BIN_NAME}" ]]; then
-		local _smoke_out
-		_smoke_out=$("${PREFIX}/bin/${BIN_NAME}" --version 2>&1 | head -1) || true
-		if [[ -n "$_smoke_out" && "$_smoke_out" == *"$VERSION"* ]]; then
-			ok "smoke test: ${BIN_NAME} 版本匹配 (${_smoke_out})"
-			_log_file "smoke test PASS: ${_smoke_out}"
-		else
-			# [log-review] warn:降级自error——版本输出异常属部署产物异常，但可不阻塞安装流程，供人工复核
-			warn "smoke test: ${BIN_NAME} --version 未能匹配期望 ${VERSION} (got: '${_smoke_out:-无输出}')"
-			_log_file "smoke test FAIL: expected *${VERSION}*, got '${_smoke_out:-empty}'"
-		fi
-	else
-		# [log-review] warn:降级自error——二进制缺失属安装异常但可重装恢复，不影响已安装其他组件
-		warn "smoke test: ${PREFIX}/bin/${BIN_NAME} 不存在"
-		_log_file "smoke test FAIL: ${BIN_NAME} not found"
-	fi
-
+	_log_file "deploy_result host=${HOST_NAME} status=PASS version=${VERSION} head=${head_short} build=${build_stamp} sha256=${build_sha256} smoke=PASS"
 	_log_file "Full log: ${INSTALL_LOG}"
 }
 
@@ -1175,4 +1234,6 @@ main() {
 	esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	main "$@"
+fi

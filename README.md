@@ -65,7 +65,10 @@ sudo ./install.sh --clean
 ```
 
 > **部署范围 = 节点级**：`install.sh` 只写执行它的节点。共享 release worktree 下
-> `git pull` 只在拉取的节点触发 post-merge，其余节点由运维逐节点部署。
+> `git pull` 只在拉取的节点触发 post-merge，其余节点由运维逐节点部署。安装日志按节点
+> 分文件（`./log/install.<hostname>.log`），结果行 `deploy_result host=... status=PASS`
+> 记录 `head` / `build` / `sha256` / `smoke=PASS`；安装产物 checksum、软链目标或
+> `--version` 与构建产物不一致时安装失败退出。
 
 **`install.sh` 执行流程**：
 
@@ -88,7 +91,7 @@ sudo ./install.sh --clean
 | `AI_MIRROR_CONFIG_DIR` | `/etc/ai-mirror` | 配置文件目录 |
 | `AI_MIRROR_DATA_DIR` | `/var/lib/ai-mirror` | 数据目录 |
 
-安装日志保存在 `./log/install.log`。
+安装日志按节点保存在 `./log/install.<hostname>.log`。
 
 ### 运行环境
 

@@ -724,14 +724,25 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   // copy_files：主用户文件复制到 AI home（不挂载）。属主设为主用户，AI 用户
   // 不是 owner → 不能 chmod；权限无写位（源有执行位时 0555，否则 0444）。
   // 目标上的历史 bind 层先剥离，再由 ensure_copy 原子替换。
-  if (!ctx.config.mount.raw_copy_files.empty()) {
+  //
+  // 有效集合 = 配置 copy_files ∪ platform_copy_files()：入口文件是 shell/git
+  // 固定读取项，配置文件漏列（如历史 toml 缺 ~/.hushlogin）不得让目标脱离
+  // 属主口径。每个目标先登记 copy_target_keys 再复制，源缺失时只跳过复制、
+  // 保护仍生效（fail-closed：宁可保持只读副本，也不交给 Third pass 改属主）。
+  {
     struct passwd *main_pw = getpwnam(main_user.c_str());
     if (main_pw == nullptr) {
       utils::get_logger()->warn(
           "copy_files: cannot resolve main user '{}', skipped", main_user);
     } else {
       const fs::path main_home_dir(main_pw->pw_dir);
-      for (const auto &raw : ctx.config.mount.raw_copy_files) {
+      std::vector<std::string> effective_copy_files =
+          ctx.config.mount.raw_copy_files;
+      for (const auto &entry : core::ConfigParser::platform_copy_files())
+        effective_copy_files.push_back(entry.string());
+
+      std::set<std::string> registered_keys;
+      for (const auto &raw : effective_copy_files) {
         const fs::path source = core::expand_against_home(raw, main_home_dir);
         std::error_code rel_ec;
         const fs::path rel = fs::relative(source, main_home_dir, rel_ec);
@@ -742,7 +753,19 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
           continue;
         }
         const fs::path target = fs::path(home_dir) / rel;
-        copy_target_keys.insert(core::path_key(target));
+        const std::string target_key = core::path_key(target);
+        copy_target_keys.insert(target_key);
+        if (!registered_keys.insert(target_key).second)
+          continue;
+        std::error_code type_ec;
+        if (!fs::is_regular_file(source, type_ec)) {
+          // 源缺失（如主用户未配置 ~/.git-complete.sh）不是故障：保留保护但
+          // 不复制，避免每轮 update 输出噪声 warning。
+          utils::get_logger()->debug(
+              "copy_files: source missing, keep protection only: {}",
+              source.string());
+          continue;
+        }
         std::string err;
         const auto outcome = core::ensure_copy(source, target, main_pw->pw_uid,
                                                main_pw->pw_gid, &err);
@@ -2418,16 +2441,12 @@ int cmd_mv(const std::string &src, const std::string &dst, bool verbose) {
 // 决策输出（_am_remote_cmd）与实际 execv 必须用同一字符串，否则 shell 侧
 // eval 的命令与直接执行路径会分叉。单引号转义统一走 utils::shell_escape。
 //
-// safe.directory 只以命令作用域环境变量注入，禁止执行 `git config --global
-// --add`：AI home 的 .gitconfig 属 `[mount].copy_files` 副本，属主必须是主用户、
-// 权限 0444（root.md §2）。git 改写已有 config 时保留原文件权限但以写者身份
-// 建新 inode（rename 换主），于是每次 `am cd` 都把 .gitconfig 变成 AI 用户所有，
-// 属主约定失效且 AI 用户可改写。实测 2026-12-15T02:52Z/02:53Z：imaxx_aimirror
-// 与 ai_jry4953oo7ot 的 .gitconfig 由 maxx:maxx 444 变为 AI 用户所有，并累积
-// 每次 `am cd` 追加的重复 safe.directory 行。
-// GIT_CONFIG_COUNT 属 git 命令作用域配置，`safe.directory` 在该作用域被采信
-// （实测 git 2.43：GIT_CONFIG_GLOBAL=/dev/null 时环境变量版本可解除 dubious
-// ownership，纯 global 缺失则报错），且只影响本 shell 及其子进程，不写文件。
+// safe.directory 只走命令作用域环境变量注入，禁止 git config --global：
+// AI home 的 .gitconfig 是 copy_files 副本，属主必须主用户、权限 444
+// （root.md §2），而 git 改写 config 会以写者身份建新 inode，每次 am cd
+// 都把属主变成 AI 用户（实测 2026-12-15T02:52Z：maxx 444 → AI 用户所有）。
+// GIT_CONFIG_COUNT 属命令作用域配置，safe.directory 在该作用域被采信
+// （git 2.43 实测可解除 dubious ownership），且只在内存生效不写文件。
 static std::string build_remote_cmd(const std::string &target_path) {
   const std::string quoted = utils::shell_escape(target_path);
   return "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "

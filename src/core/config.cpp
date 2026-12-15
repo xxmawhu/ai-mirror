@@ -431,21 +431,30 @@ Config ConfigParser::load_default() {
 }
 
 std::vector<fs::path> ConfigParser::default_mount_paths() {
-  // 最小必要集，逐条取证见 plan/20261210_mount-entries-reduction.md：
-  //   ~/.bashrc, ~/.bash_profile  非登录 / 登录 shell 入口
-  //   ~/.hushlogin                0 字节，抑制登录 banner
-  //   ~/.gitconfig                git 身份与 safe.directory
-  //   ~/.git-complete.sh          由 bash_config/bashrc source
-  //   ~/.config                   bash_config/git/opencode 配置
-  //   ~/.local/bin                平台 CLI
-  //   ~/.local/lib                python user-site 依赖
-  // 已剔除 ~/.share（源目录 0 条目、无引用）与 ~/.profile（有
-  // .bash_profile 时 bash 从不读）。
+  // 只保留目录项，逐条取证见 plan/20261210_mount-entries-reduction.md：
+  //   ~/.config      bash_config/git/opencode 配置（逐实体只读 bind）
+  //   ~/.local/bin   平台 CLI
+  //   ~/.local/lib   python user-site 依赖
+  // 入口文件（.bashrc/.bash_profile/.hushlogin/.gitconfig/
+  // .git-complete.sh）属 copy_files，见 platform_copy_files()；混进挂载
+  // 清单会让新配置把它们当 bind 目标，绕开「复制 + 主用户属主」口径
+  // （2026-12-15 issue f8e6788b）。
+  return {
+      fs::path("~/.config"),
+      fs::path("~/.local/bin"),
+      fs::path("~/.local/lib"),
+  };
+}
+
+std::vector<fs::path> ConfigParser::platform_copy_files() {
+  // 平台固定入口文件集：bash 登录/非登录入口、登录 banner 抑制、git 身份、
+  // bash_config 的 source 目标。属 copy_files（复制到 AI home，属主为主用户、
+  // 权限 0444/0555），不做挂载。作单一来源供 do_configure 与默认配置共用，
+  // 使配置文件漏列某项（如历史 toml 缺 ~/.hushlogin）时保护集合仍完整。
   return {
       fs::path("~/.bashrc"),          fs::path("~/.bash_profile"),
       fs::path("~/.hushlogin"),       fs::path("~/.gitconfig"),
-      fs::path("~/.git-complete.sh"), fs::path("~/.config"),
-      fs::path("~/.local/bin"),       fs::path("~/.local/lib"),
+      fs::path("~/.git-complete.sh"),
   };
 }
 
@@ -453,6 +462,10 @@ Config ConfigParser::create_default_config(const fs::path &config_path) {
   Config config;
   config.config_path = config_path;
   config.mount.paths = default_mount_paths();
+  for (const auto &entry : platform_copy_files()) {
+    config.mount.raw_copy_files.push_back(entry.string());
+    config.mount.copy_files.push_back(entry);
+  }
   config.ssh.key_type = "ed25519";
   // key_path: Leave empty to enable runtime auto-detection (id_ed25519 > id_rsa
   // > id_ecdsa > ai-mirror) ai_default_key: Public key path for authorizing

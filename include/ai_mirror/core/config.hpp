@@ -67,9 +67,15 @@ public:
   static bool save(const Config &config, const fs::path &config_path);
   static Config create_default_config(const fs::path &config_path);
 
-  /// 返回自动生成配置使用的只读挂载清单（每实体 8 条）。
-  /// @return 相对主用户 home 的路径列表，顺序固定。
+  /// 返回自动生成配置使用的只读挂载清单（每实体 3 条目录项）。
+  /// @return 相对主用户 home 的目录列表，顺序固定。
   static std::vector<fs::path> default_mount_paths();
+
+  /// 返回平台固定入口文件集（不做挂载，按 copy_files 复制到 AI home）。
+  /// 这 5 项是 shell/git 读取的固定入口，任何配置都必须受 copy_files 属主
+  /// 口径保护；`am update` 的有效复制集合 = 配置 copy_files ∪ 本集合。
+  /// @return 相对主用户 home 的路径列表，顺序固定。
+  static std::vector<fs::path> platform_copy_files();
 
 private:
   static fs::path expand_path(const std::string &path);

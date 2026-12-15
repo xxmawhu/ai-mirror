@@ -8,6 +8,16 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-15 (copy_files 保护集合与配置解耦：新增
+//               ConfigParser::platform_copy_files() 固定入口文件集
+//               （.bashrc/.bash_profile/.hushlogin/.gitconfig/.git-complete.sh），
+//               default_mount_paths() 收敛为 3 个目录项，create_default_config()
+//               把入口文件写入 copy_files；do_configure 先登记保护再复制、源缺失
+//               仍保持保护，修复 am update Third pass 把 .hushlogin chown 成 AI
+//               用户（issue f8e6788b）；am cd 的 safe.directory 改用
+//               GIT_CONFIG_COUNT 命令作用域注入，不再改写主用户属主的
+//               ~/.gitconfig 副本)
+//
 // Last updated: 2026-12-15 (清理运维与测试脚本：删除一次性修复/部署/诊断/容器
 //               测试脚本与测试 Docker 构建，保留 commit/submodule 自动化与 C++
 //               单测（commit hook 第三阶段改跑 ctest）；彻底移除 /var/lib/ai-mirror/

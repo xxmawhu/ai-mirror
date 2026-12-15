@@ -8,18 +8,21 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-15 (清理运维与测试脚本：删除一次性修复/部署/诊断/容器
+//               测试脚本与测试 Docker 构建，保留 commit/submodule 自动化与 C++
+//               单测（commit hook 第三阶段改跑 ctest）；彻底移除 /var/lib/ai-mirror/
+//               share 共享只读视图：删除 SharedHome 模块与配置项 shared_root、
+//               旧链接/遗留视图清理代码、health/status/config 相关分支及安装时
+//               创建 share 目录，所有只读挂载统一逐实体只读 bind)
+//
 // Last updated: 2026-12-14 (用户指令「这个脚本不依赖 am 的代码……立刻清理干净
-//               am 的源码，特别是 --mount-only 这类参数」：存量迁移使用独立
-//               临时运行脚本 scripts/fix-share-config.sh，自行执行
-//               mount/umount/chown，不调用 am、不读取 am 配置；该脚本只由维护者
-//               手动执行一次，不进入安装链路（不部署、不加 sudoers、不设安装
-//               阶段）；撤销 update --mount-only 及配套轻量路径改动，am 对外
-//               接口回到本特性引入前状态)
+//               am 的源码，特别是 --mount-only 这类参数」：撤销 update
+//               --mount-only 及配套轻量路径改动，am 对外接口回到本特性引入前
+//               状态；存量迁移由独立脚本交付并已移交 server-fix 项目)
 //
 // Last updated: 2026-12-14 (用户指令修正初始化逻辑：`~/.config` 禁止复制与
-//               共享视图软链接，改为逐实体目录只读 bind（含旧链接迁移与无
-//               引用遗留全局 bind 清理）；copy_files 复制文件属主固定为主
-//               用户，Third pass 递归 chown 跳过这些目标；规则写入
+//               共享视图软链接，改为逐实体目录只读 bind；copy_files 复制文件
+//               属主固定为主用户，Third pass 递归 chown 跳过这些目标；规则写入
 //               memory/root.md §2)
 //
 // Last updated: 2026-12-14 (按用户指令删除全部 watch 相关代码与后台进程：

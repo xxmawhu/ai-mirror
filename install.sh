@@ -11,7 +11,7 @@
 #
 # 部署范围 = 节点级：install.sh 只写执行它的节点（/usr/local/bin、
 # /etc/systemd/system、/etc/logrotate.d）。共享 release worktree 下 git pull 只在
-# 实际拉取的节点触发 post-merge，其余节点需按节点部署（scripts/deploy-all-nodes.sh）。
+# 实际拉取的节点触发 post-merge，其余节点由运维按节点部署。
 #
 # 权限策略（2026-08-30）：不再预检查 sudo 可用性（旧 require_sudo 在无权限时
 # exit 0 静默"成功"，导致生产机以为装好了实为未部署 —— neotrino 免密失效同源）。
@@ -549,12 +549,6 @@ phase_install() {
 	fi
 	cd "${SCRIPT_DIR}"
 
-	# 共享只读视图根（issue 3c0ef406）：只读配置项在此各落 1 条全局 ro bind，
-	# AI home 内是指向它的符号链接，挂载总量不随实体数增长。root:root 0755。
-	sudo mkdir -p "${DATA_DIR}/share"
-	sudo chown root:root "${DATA_DIR}/share"
-	sudo chmod 0755 "${DATA_DIR}/share"
-
 	# 2026-12-14 用户指令：删除所有 watch 相关代码与后台进程。
 	# 旧版本装过 am-mount-watch（timer / 常驻 / oneshot 三种形态）；升级时
 	# 一次性清掉单元、drop-in、binary、logrotate 与日志，不留后台进程。
@@ -761,7 +755,7 @@ SUDOERS
 					ok "install 免密白名单已生效（${SUDO_USER} 后续运行 install.sh 免密）"
 				else
 					# [log-review] warn：规则写入但 sudo -n 自检失败——可能被字典序更晚规则遮蔽，不影响 am 主功能
-					warn "install 免密白名单写入但自检失败（${_inst_file}），后续安装可能仍提示密码（用 scripts/diag-sudoers.sh 复核）"
+					warn "install 免密白名单写入但自检失败（${_inst_file}），后续安装可能仍提示密码"
 				fi
 			else
 				if [[ "$_vinst" == *"syntax error"* ]]; then
@@ -891,9 +885,9 @@ SUDOERS
 			# 无法自动校验（可容忍——规则已写入，密码模式下 sudo -n 天然失败）：
 			# 安装正常继续，部署完成后用 am 实际命令确认免密（验收点）
 			warn "当前调用者 sudo 需密码或无查询权限，已跳过 am 免密自动校验（属预期降级）"
-			warn "部署完成后请验证: am health 应免密执行；完整复核: sudo bash scripts/diag-sudoers.sh maxx"
+			warn "部署完成后请验证: am health 应免密执行"
 		elif [[ ${#_fail_users[@]} -gt 0 ]]; then
-			error "sudoers NOPASSWD 未对以下组员实际免密生效（${_fail_users[*]}），可用 scripts/diag-sudoers.sh 定位、scripts/ensure-user-sudoers.sh 修复"
+			error "sudoers NOPASSWD 未对以下组员实际免密生效（${_fail_users[*]}），可用 scripts/ensure-user-sudoers.sh 修复"
 			return 1
 		else
 			ok "sudoers NOPASSWD 规则已双层验证（存在性 + 实际裁决）生效（${check_users[*]} 可免密执行 am）"

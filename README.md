@@ -65,8 +65,7 @@ sudo ./install.sh --clean
 ```
 
 > **部署范围 = 节点级**：`install.sh` 只写执行它的节点。共享 release worktree 下
-> `git pull` 只在拉取的节点触发 post-merge，其余节点需逐节点部署（运维执行
-> `scripts/deploy-all-nodes.sh`）。
+> `git pull` 只在拉取的节点触发 post-merge，其余节点由运维逐节点部署。
 
 **`install.sh` 执行流程**：
 
@@ -94,7 +93,6 @@ sudo ./install.sh --clean
 ### 运行环境
 
 - Linux（任何发行版）
-- Docker 集成测试: Ubuntu 22.04 / 24.04
 
 ## 使用
 

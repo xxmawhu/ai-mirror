@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ai_mirror/core/shared_home.hpp"
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -33,10 +32,6 @@ struct Config {
     // 复制文件列表：不做挂载，把主用户文件复制到 AI home，属主为主用户、
     // 权限无写位（脚本保留执行位）。用于 shell 入口等单文件配置项。
     std::vector<fs::path> copy_files;
-    // 共享只读视图根目录：非空时，`paths` 的每一项只做 1 条全局 ro bind，
-    // 各 AI 用户 home 内用符号链接指向该视图（issue 3c0ef406）。
-    // 空字符串关闭共享视图，退回每实体 bind（回滚路径）。
-    fs::path shared_root{kDefaultShareRoot};
     // 配置文件中的原始字符串（未做 ~ 展开）。root 进程（sudo 提升后的
     // am）用 get_effective_home() 展开 "~" 会得到 /root，
     // 必须保留原文才能按「主用户 home」重新展开。

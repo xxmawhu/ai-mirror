@@ -9,7 +9,6 @@
 #include "ai_mirror/core/logind_session.hpp"
 #include "ai_mirror/core/path_key.hpp"
 #include "ai_mirror/core/path_resolver.hpp"
-#include "ai_mirror/core/shared_home.hpp"
 #include "ai_mirror/core/ssh_manager.hpp"
 #include "ai_mirror/core/user_manager.hpp"
 #include "ai_mirror/daemon/health_check.hpp"
@@ -156,26 +155,6 @@ static bool chmod_copied_path_recursive(const fs::path &p) {
     }
   }
   return true;
-}
-
-// Read-only sources exposed through the shared view (issue 3c0ef406).
-// Only existing, resolvable, read-only config entries are included; writable
-// entries stay per-entity and are never shared.
-static std::vector<fs::path>
-shared_read_only_sources(const core::Config &config) {
-  std::vector<fs::path> out;
-  for (const auto &spec : config.mount_specs()) {
-    if (!spec.read_only)
-      continue;
-    auto source = core::PathResolver::resolve(spec.path.string());
-    if (!source)
-      continue;
-    std::error_code ec;
-    if (!fs::exists(*source, ec) || ec)
-      continue;
-    out.push_back(*source);
-  }
-  return out;
 }
 
 static int do_configure(CommandContext &ctx, const core::UserInfo &state,
@@ -682,22 +661,15 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
 
   // Mount plan: read-only paths plus the explicit writable list.  The same
   // source can only be mounted once, so mount_specs() dedupes with writable
-  // winning.
-  //
-  // 共享只读视图（issue 3c0ef406）：只读项不再每实体 bind，而是每项 1 条
-  // 全局 ro bind（share_root 下）+ 各 home 内符号链接。可写项（write_paths）
-  // 保持每实体 rw bind —— 写权限必须逐实体隔离，不能共享。
+  // winning. All entries are per-entity bind mounts (read-only sources ro,
+  // write_paths rw).
   struct MountPlan {
     fs::path source;
     fs::path target;
     bool read_only{true};
   };
   std::vector<MountPlan> mount_plans;
-  std::vector<MountPlan> shared_plans;
   std::map<std::string, std::size_t> plan_index; // target -> mount_plans index
-  std::set<std::string> shared_target_seen;
-  core::SharedHome shared_view(ctx.config.mount.shared_root,
-                               utils::get_home_dir(main_user));
   int mount_failures = 0;
 
   std::set<std::string> configured_targets;
@@ -712,17 +684,6 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
                                                           main_user, home_dir);
     const std::string target_key = target.string();
     configured_targets.insert(target_key);
-    // 用户 2026-12-14 指令（memory/root.md §2）：`.config` 禁止进入共享视图，
-    // 必须逐实体只读 bind —— 共享视图会在 root:root 0755 的 share 根下形成
-    // 一条本机所有用户可读的主用户凭据视图。
-    if (spec.read_only && shared_view.enabled() &&
-        !shared_view.direct_mount_only(source) &&
-        !shared_view.share_path_for(source).empty()) {
-      if (shared_target_seen.insert(target_key).second) {
-        shared_plans.push_back({source, target, true});
-      }
-      continue;
-    }
     auto it = plan_index.find(target_key);
     if (it != plan_index.end()) {
       // 两个配置路径经符号链接指向同一目标：只挂载一次，可写优先
@@ -755,42 +716,6 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
     utils::get_logger()->info("Cleaned {} duplicate mount(s) for {}",
                               dup_cleaned, username);
   }
-
-  // 共享只读视图迁移：确保全局 ro bind 存在，再把该实体 home 内的同名
-  // per-entity bind 逐层剥离并替换为符号链接。失败逐项跳过（fail-closed），
-  // 保留原挂载，下一次 am update 重试。
-  for (const auto &plan : shared_plans) {
-    if (!utils::is_path_allowed(plan.source, main_user,
-                                ctx.config.user.allowed_bases)) {
-      continue;
-    }
-    core::SharedEntry entry{plan.source,
-                            shared_view.share_path_for(plan.source),
-                            plan.target, fs::path(home_dir)};
-    std::string err;
-    if (!shared_view.ensure_mount(entry, &err)) {
-      mount_failures++;
-      utils::get_logger()->warn("Shared view mount failed ({} -> {}): {}",
-                                entry.source.string(),
-                                entry.share_path.string(), err);
-      continue;
-    }
-    std::string action;
-    if (!shared_view.ensure_link(entry, state.uid, state.gid, &action, &err)) {
-      mount_failures++;
-      utils::get_logger()->warn("Shared view link failed ({}): {}",
-                                entry.link_path.string(), err);
-      continue;
-    }
-    if (action != "none") {
-      fixes++;
-      utils::get_logger()->info("Shared view {}: {} -> {}", action,
-                                entry.link_path.string(),
-                                entry.share_path.string());
-    }
-  }
-  // 迁移改变了内核挂载表：后续归属修复/陈旧清理必须看最新状态。
-  ctx.graft->invalidate_cache();
 
   // copy_files 目标集合：复制阶段写入，第三遍递归 chown 必须跳过（属主固定
   // 为主用户，见 memory/root.md §2）。
@@ -841,26 +766,6 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
     if (!utils::is_path_allowed(source, main_user,
                                 ctx.config.user.allowed_bases))
       continue;
-
-    // 2026-12-14：`.config` 由共享视图软链接改回逐实体只读 bind
-    // （memory/root.md §2）。目标若仍是指向共享视图的软链接，先删除链接；
-    // 否则 mount 会沿链接解析到共享路径上（那里已有全局 bind），变成叠层。
-    if (core::SharedHome::is_shared_link(target,
-                                         ctx.config.mount.shared_root)) {
-      if (!core::SharedHome::remove_shared_link(target,
-                                                ctx.config.mount.shared_root)) {
-        // [log-review] 删链接失败会导致后续 mount 叠在共享路径上，
-        // 属 error 降级 warning，并计入挂载失败交由下次 update 重试。
-        utils::get_logger()->warn(
-            "Failed to remove legacy shared-view link: {}", target.string());
-        mount_failures++;
-        continue;
-      }
-      utils::get_logger()->info(
-          "Removed legacy shared-view link (per-entity bind now): {}",
-          target.string());
-      fixes++;
-    }
 
     // Check if target is mounted and whether it's stale.
     // A bind mount becomes stale when its source is deleted, making the
@@ -1040,102 +945,6 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
           is_mounted, is_stale, home_dir);
     }
   }
-
-  // 2026-12-14：`.config` 不再进入共享视图。旧版本在 share 根下留下的全局
-  // ro bind 位于 root:root 0755 目录，本机任意用户可读主用户凭据。确认没有
-  // 任何实体 home 仍指向该视图时摘除挂载与占位目录；扫描不完整或仍有引用
-  // 则保留（fail-closed：不猜、不打断仍在使用的实体）。
-  if (shared_view.enabled()) {
-    for (const auto &spec : ctx.config.mount_specs()) {
-      auto source_opt = core::PathResolver::resolve(spec.path.string());
-      if (!source_opt || !shared_view.direct_mount_only(*source_opt)) {
-        continue;
-      }
-      const fs::path share_path = shared_view.share_path_for(*source_opt);
-      if (share_path.empty() ||
-          core::SharedHome::layer_count(share_path) == 0) {
-        continue;
-      }
-      const fs::path rel =
-          fs::relative(share_path, ctx.config.mount.shared_root);
-      if (rel.empty() || rel.native().rfind("..", 0) == 0) {
-        continue;
-      }
-
-      bool scan_ok = true;
-      std::vector<fs::path> candidate_homes;
-      {
-        std::error_code scan_ec;
-        fs::directory_iterator it("/home", scan_ec);
-        for (; !scan_ec && it != fs::directory_iterator();
-             it.increment(scan_ec)) {
-          candidate_homes.push_back(it->path());
-        }
-        if (scan_ec) {
-          scan_ok = false;
-        }
-      }
-      if (scan_ok) {
-        std::error_code reg_ec;
-        fs::directory_iterator it("/var/lib/ai-mirror/projects", reg_ec);
-        for (; !reg_ec && it != fs::directory_iterator();
-             it.increment(reg_ec)) {
-          if (it->path().extension() != ".json") {
-            continue;
-          }
-          std::ifstream reg_file(it->path());
-          if (!reg_file) {
-            scan_ok = false;
-            break;
-          }
-          const auto reg = nlohmann::json::parse(reg_file, nullptr,
-                                                 /*allow_exceptions=*/false);
-          if (reg.is_discarded() || !reg.contains("project_path") ||
-              !reg["project_path"].is_string()) {
-            scan_ok = false;
-            break;
-          }
-          candidate_homes.emplace_back(reg["project_path"].get<std::string>());
-        }
-        if (reg_ec) {
-          scan_ok = false;
-        }
-      }
-      if (!scan_ok) {
-        utils::get_logger()->info(
-            "Shared view cleanup skipped (home scan incomplete): {}",
-            share_path.string());
-        continue;
-      }
-
-      bool still_linked = false;
-      for (const auto &candidate : candidate_homes) {
-        if (core::SharedHome::is_shared_link(candidate / rel,
-                                             ctx.config.mount.shared_root)) {
-          still_linked = true;
-          break;
-        }
-      }
-      if (still_linked) {
-        continue;
-      }
-
-      if (!ctx.graft->unmount(share_path, true)) {
-        // [log-review] 摘除遗留共享视图失败 = 凭据目录仍被公开，
-        // 属 error 降级 warning，保留现场待下次 update 重试。
-        utils::get_logger()->warn("Failed to detach unused shared view: {}",
-                                  share_path.string());
-        continue;
-      }
-      std::error_code rm_ec;
-      fs::remove(share_path, rm_ec);
-      utils::get_logger()->info(
-          "Detached unused shared view (credentials no longer shared): {}",
-          share_path.string());
-      fixes++;
-    }
-  }
-  ctx.graft->invalidate_cache();
 
   // Second pass: fix ownership of ALL existing mounts (including those not in
   // current config) This handles the case where mounts were created with an old
@@ -2608,10 +2417,22 @@ int cmd_mv(const std::string &src, const std::string &dst, bool verbose) {
 // 远端命令唯一构造入口：git safe.directory + cd + 交互 shell。
 // 决策输出（_am_remote_cmd）与实际 execv 必须用同一字符串，否则 shell 侧
 // eval 的命令与直接执行路径会分叉。单引号转义统一走 utils::shell_escape。
+//
+// safe.directory 只以命令作用域环境变量注入，禁止执行 `git config --global
+// --add`：AI home 的 .gitconfig 属 `[mount].copy_files` 副本，属主必须是主用户、
+// 权限 0444（root.md §2）。git 改写已有 config 时保留原文件权限但以写者身份
+// 建新 inode（rename 换主），于是每次 `am cd` 都把 .gitconfig 变成 AI 用户所有，
+// 属主约定失效且 AI 用户可改写。实测 2026-12-15T02:52Z/02:53Z：imaxx_aimirror
+// 与 ai_jry4953oo7ot 的 .gitconfig 由 maxx:maxx 444 变为 AI 用户所有，并累积
+// 每次 `am cd` 追加的重复 safe.directory 行。
+// GIT_CONFIG_COUNT 属 git 命令作用域配置，`safe.directory` 在该作用域被采信
+// （实测 git 2.43：GIT_CONFIG_GLOBAL=/dev/null 时环境变量版本可解除 dubious
+// ownership，纯 global 缺失则报错），且只影响本 shell 及其子进程，不写文件。
 static std::string build_remote_cmd(const std::string &target_path) {
   const std::string quoted = utils::shell_escape(target_path);
-  return "git config --global --add safe.directory " + quoted +
-         " 2>/dev/null || true; cd " + quoted + " && exec bash -l";
+  return "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "
+         "GIT_CONFIG_VALUE_0=" +
+         quoted + "; cd " + quoted + " && exec bash -l";
 }
 
 // 交互 SSH 连接复用（issue 3a6cfe88）：ControlPath 目录与 socket。
@@ -3094,56 +2915,6 @@ int cmd_health([[maybe_unused]] bool verbose) {
     }
   }
 
-  // Shared read-only view (issue 3c0ef406): each read-only config entry is a
-  // single global ro bind under shared_root, and every AI home carries a
-  // symlink to it. Health here = bind present + link resolves; per-entity
-  // bind mounts are no longer expected for these entries.
-  const core::SharedHome shared_view(ctx.config.mount.shared_root,
-                                     utils::get_home_dir(main_user));
-  if (shared_view.enabled()) {
-    const auto sources = shared_read_only_sources(ctx.config);
-    std::set<std::string> share_paths;
-    for (const auto &source : sources) {
-      const fs::path sp = shared_view.share_path_for(source);
-      if (sp.empty())
-        continue;
-      share_paths.insert(sp.string());
-      if (core::SharedHome::layer_count(sp) == 0) {
-        daemon::HealthStatus s;
-        s.mount_point = sp.string();
-        s.healthy = false;
-        s.stale = true;
-        s.detail = "shared view not mounted (run 'am update <project>')";
-        statuses.push_back(s);
-      }
-    }
-    std::size_t link_ok = 0;
-    std::size_t link_bad = 0;
-    for (const auto &[home_dir, username] : user_home_to_name) {
-      for (const auto &entry : shared_view.plan(home_dir, sources)) {
-        std::error_code stat_ec;
-        const bool ok = core::SharedHome::is_shared_link(
-                            entry.link_path, ctx.config.mount.shared_root) &&
-                        fs::exists(entry.link_path, stat_ec) && !stat_ec;
-        if (ok) {
-          ++link_ok;
-          continue;
-        }
-        ++link_bad;
-        daemon::HealthStatus s;
-        s.mount_point = entry.link_path.string();
-        s.healthy = false;
-        s.stale = true;
-        s.detail = "shared view link missing (run 'am update <project>' for " +
-                   username + ")";
-        statuses.push_back(s);
-      }
-    }
-    std::cout << "[INFO] shared view: " << share_paths.size()
-              << " mount(s) expected, links ok=" << link_ok
-              << " missing=" << link_bad << std::endl;
-  }
-
   // [root.md §2.3] AM home permission check: warn if group write is PRESENT
   // AI user home MUST be 0755 (owner rwx, group/other r-x), NO g+w
   // Main user operates via SSH, not via shared group write permission
@@ -3559,14 +3330,6 @@ int cmd_config([[maybe_unused]] bool verbose) {
       continue;
     std::cout << "  - " << spec.path.string() << std::endl;
   }
-  // 共享只读视图根：read-only 项在此落 1 条全局 ro bind，各 home 内是
-  // 指向它的符号链接（空值 = 已禁用，退回每实体 bind）。
-  std::cout << "Shared read-only view root: "
-            << (config.mount.shared_root.empty()
-                    ? std::string("(disabled)")
-                    : config.mount.shared_root.string())
-            << std::endl;
-
   if (!config.ai_user.groups.empty()) {
     std::cout << "AI-user groups:" << std::endl;
     for (const auto &g : config.ai_user.groups) {
@@ -3591,11 +3354,6 @@ int cmd_status([[maybe_unused]] bool verbose) {
   std::string main_user = utils::get_effective_username();
   std::string prefix = ctx.config.user.prefix;
   int unhealthy_count = 0;
-
-  // Shared read-only view (issue 3c0ef406): status is per-link, not per-mount.
-  const core::SharedHome shared_view(ctx.config.mount.shared_root,
-                                     utils::get_home_dir(main_user));
-  const auto shared_sources = shared_read_only_sources(ctx.config);
 
   for (const auto &u : users) {
     if (!is_ai_user_of(u, main_user, prefix))
@@ -4061,7 +3819,9 @@ _am() {
 			# otherwise construct from path (fallback for old binary)
 			if [[ -z "$_am_remote_cmd" ]]; then
 				local _am_escaped_path="${_am_path//\'/\'\\\'\'}"
-				_am_remote_cmd="git config --global --add safe.directory '${_am_escaped_path}' 2>/dev/null || true; cd '${_am_escaped_path}' && exec bash -l"
+				# 与 build_remote_cmd() 同口径：safe.directory 走命令作用域环境变量，
+				# 禁止 git config --global 改写主用户属主的 ~/.gitconfig 副本。
+				_am_remote_cmd="export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='${_am_escaped_path}'; cd '${_am_escaped_path}' && exec bash -l"
 			fi
 			# 连接复用（issue 3a6cfe88）：同一 AI 用户 60s 内复用一条 SSH
 			# 传输，降低 TCP/认证开销。socket 目录必须私有（0700）。

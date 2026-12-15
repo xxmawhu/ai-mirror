@@ -21,7 +21,7 @@
 #   7) 可注入配置：SUDO_CMD / SUDOERS_DIR / PREFIX / BIN_NAME 均可覆盖，
 #      供单元测试在临时目录、免 root 环境验证（不以 root 运行也能测逻辑）。
 #
-# 用法（由 install.sh / fix-sudoers-location.sh 调用，也可单独执行）：
+# 用法（由 install.sh 调用，也可单独执行）：
 #   bash scripts/ensure-user-sudoers.sh
 # 环境变量覆盖（供测试）：
 #   SUDO_CMD        sudo 前缀（默认 "sudo"；测试可设为 "" 或 "env"）

@@ -34,6 +34,8 @@ CONFIG_DIR="${AI_MIRROR_CONFIG_DIR:-/etc/ai-mirror}"
 DATA_DIR="${AI_MIRROR_DATA_DIR:-/var/lib/ai-mirror}"
 BIN_NAME="ai-mirror-bin"
 WRAPPER_NAME="am"
+BOOT_AUTO_FIX_UNIT="am-boot-auto-fix-all.service"
+BOOT_AUTO_FIX_UNIT_PATH="/etc/systemd/system/${BOOT_AUTO_FIX_UNIT}"
 
 # ---- Error Tracking ----
 CURRENT_PHASE="init"
@@ -498,6 +500,101 @@ remove_legacy_mount_watch() {
 	return 0
 }
 
+# ---- Boot auto-fix-all unit ----
+# 开机单次执行 am auto-fix-all，并由 Before=cron.service 保证在所有用户 cron 任务前完成。
+# 内联维护：子模块不包含 scripts/ 目录，install.sh 必须自包含（口径同旧 am-mount-watch）。
+systemd_available() {
+	command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]
+}
+
+configure_boot_auto_fix_all() {
+	if ! systemd_available; then
+		# [log-review] warn:降级自error——容器/CI 等无 systemd 环境跳过配置，不影响主程序安装
+		warn "systemd 未运行，跳过 ${BOOT_AUTO_FIX_UNIT} 配置"
+		_log_file "boot-auto-fix: skipped (systemd unavailable)"
+		return 0
+	fi
+	local tmp_unit is_enabled
+	if ! tmp_unit=$(sudo mktemp "${BOOT_AUTO_FIX_UNIT_PATH}.tmp.XXXXXX"); then
+		ERROR_MSG="Failed to create temp unit file for ${BOOT_AUTO_FIX_UNIT}"
+		fail "配置开机 am auto-fix-all 失败 (mktemp)"
+		return 1
+	fi
+	if ! {
+		printf '%s\n' \
+			'[Unit]' \
+			'Description=ai-mirror boot mount repair (am auto-fix-all)' \
+			'After=local-fs.target remote-fs.target beegfs-client.service' \
+			'Wants=beegfs-client.service' \
+			'Before=cron.service' \
+			'' \
+			'[Service]' \
+			'Type=oneshot'
+		printf 'ExecStart=%s/bin/%s auto-fix-all\n' "$PREFIX" "$WRAPPER_NAME"
+		printf '%s\n' \
+			'TimeoutStartSec=300' \
+			'RemainAfterExit=no' \
+			'' \
+			'[Install]' \
+			'WantedBy=multi-user.target'
+	} | sudo tee "$tmp_unit" >/dev/null; then
+		sudo rm -f "$tmp_unit" 2>/dev/null || true
+		ERROR_MSG="Failed to write ${BOOT_AUTO_FIX_UNIT}"
+		fail "配置开机 am auto-fix-all 失败 (写单元)"
+		return 1
+	fi
+	if ! sudo chmod 0644 "$tmp_unit" || ! sudo mv -f "$tmp_unit" "$BOOT_AUTO_FIX_UNIT_PATH"; then
+		sudo rm -f "$tmp_unit" 2>/dev/null || true
+		ERROR_MSG="Failed to install ${BOOT_AUTO_FIX_UNIT}"
+		fail "配置开机 am auto-fix-all 失败 (落盘)"
+		return 1
+	fi
+	if ! sudo systemctl daemon-reload; then
+		ERROR_MSG="systemd daemon-reload failed for ${BOOT_AUTO_FIX_UNIT}"
+		fail "配置开机 am auto-fix-all 失败 (daemon-reload)"
+		return 1
+	fi
+	if ! sudo systemctl enable "${BOOT_AUTO_FIX_UNIT}"; then
+		ERROR_MSG="Failed to enable ${BOOT_AUTO_FIX_UNIT}"
+		fail "配置开机 am auto-fix-all 失败 (enable)"
+		return 1
+	fi
+	is_enabled=$(systemctl is-enabled "${BOOT_AUTO_FIX_UNIT}" 2>/dev/null || true)
+	if [[ "$is_enabled" != "enabled" ]]; then
+		ERROR_MSG="${BOOT_AUTO_FIX_UNIT} not enabled after install"
+		fail "配置开机 am auto-fix-all 失败 (is-enabled=${is_enabled:-unknown})"
+		return 1
+	fi
+	_log_file "boot auto-fix-all: unit=${BOOT_AUTO_FIX_UNIT_PATH} enabled=${is_enabled} before=cron.service"
+	log "  已配置开机单次挂载修复（${BOOT_AUTO_FIX_UNIT}，cron 前执行）"
+	return 0
+}
+
+remove_boot_auto_fix_all() {
+	local removed=0
+	if sudo test -f "${BOOT_AUTO_FIX_UNIT_PATH}" ||
+		sudo test -L "${BOOT_AUTO_FIX_UNIT_PATH}" ||
+		sudo test -d "${BOOT_AUTO_FIX_UNIT_PATH}.d"; then
+		removed=1
+		if systemd_available; then
+			sudo systemctl disable --now "${BOOT_AUTO_FIX_UNIT}" 2>/dev/null || true
+			sudo systemctl stop "${BOOT_AUTO_FIX_UNIT}" 2>/dev/null || true
+			sudo systemctl reset-failed "${BOOT_AUTO_FIX_UNIT}" 2>/dev/null || true
+		fi
+		sudo rm -f "${BOOT_AUTO_FIX_UNIT_PATH}"
+		sudo rm -rf "${BOOT_AUTO_FIX_UNIT_PATH}.d"
+		sudo rm -f "/etc/systemd/system/multi-user.target.wants/${BOOT_AUTO_FIX_UNIT}"
+		if systemd_available; then
+			sudo systemctl daemon-reload 2>/dev/null || true
+		fi
+	fi
+	if ((removed == 1)); then
+		log "  Removed ${BOOT_AUTO_FIX_UNIT}"
+		_log_file "removed ${BOOT_AUTO_FIX_UNIT}"
+	fi
+	return 0
+}
+
 # ---- Phase: Install ----
 phase_install() {
 	CURRENT_PHASE="install"
@@ -922,6 +1019,8 @@ SUDOERS
 		sudo groupadd --system ai-mirror 2>/dev/null || true
 	fi
 
+	configure_boot_auto_fix_all || return 1
+
 	ok "安装 v${VERSION}"
 }
 
@@ -1028,6 +1127,21 @@ phase_summary() {
 
 	ok "smoke test: ${BIN_NAME} 版本匹配 (${_smoke_out})"
 	_log_file "smoke test PASS: host=${HOST_NAME} version_line=${_smoke_out} build=${build_stamp} sha256=${build_sha256}"
+
+	if systemd_available; then
+		local _boot_enabled _boot_type _boot_before
+		_boot_enabled=$(systemctl is-enabled "${BOOT_AUTO_FIX_UNIT}" 2>/dev/null || true)
+		_boot_type=$(systemctl show "${BOOT_AUTO_FIX_UNIT}" -p Type --value 2>/dev/null || true)
+		_boot_before=$(systemctl show "${BOOT_AUTO_FIX_UNIT}" -p Before --value 2>/dev/null || true)
+		if [[ "$_boot_enabled" != "enabled" || "$_boot_type" != "oneshot" || " $_boot_before " != *" cron.service "* ]]; then
+			ERROR_MSG="${BOOT_AUTO_FIX_UNIT} verify failed: enabled=${_boot_enabled:-unknown}, type=${_boot_type:-unknown}, before=${_boot_before:-unknown}"
+			fail "验证失败 (${BOOT_AUTO_FIX_UNIT} 未启用/类型异常/未排在 cron 前)"
+			_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=boot_auto_fix_unit version=${VERSION} head=${head_short} build=${build_stamp} enabled=${_boot_enabled:-unknown} type=${_boot_type:-unknown} before=${_boot_before:-unknown}"
+			return 1
+		fi
+		_log_file "boot auto-fix-all verify PASS: unit=${BOOT_AUTO_FIX_UNIT} enabled=enabled type=oneshot before=cron.service"
+	fi
+
 	ok "安装完成 v${VERSION}: ${PREFIX}/bin/${WRAPPER_NAME}  (source ~/.bashrc 生效)"
 	_log_file "deploy_result host=${HOST_NAME} status=PASS version=${VERSION} head=${head_short} build=${build_stamp} sha256=${build_sha256} smoke=PASS"
 	_log_file "Full log: ${INSTALL_LOG}"
@@ -1181,6 +1295,7 @@ phase_clean() {
 		fi
 	fi
 
+	remove_boot_auto_fix_all
 	remove_legacy_mount_watch
 
 	log "Uninstall complete"

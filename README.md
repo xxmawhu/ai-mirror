@@ -82,6 +82,7 @@ sudo ./install.sh --clean
 | Completion | 安装 bash 补齐到 `/etc/bash_completion.d/am`（登录自动加载） |
 | Sudoers | 创建 `/etc/sudoers.d/zzz-ai-mirror`（zzz- 前缀=字典序最后防遮蔽），无通配符白名单规则（`ai-mirror` 组免密执行 am） |
 | 用户组 | 创建 `ai-mirror` 系统组 |
+| 开机修复 | 安装并启用 `am-boot-auto-fix-all.service`（oneshot，`Before=cron.service`，开机在全部用户定时任务前执行 `am auto-fix-all`）；`--clean` 时删除 |
 
 **可自定义路径**（环境变量）：
 

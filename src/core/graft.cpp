@@ -1,5 +1,6 @@
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
+#include "ai_mirror/core/chown_guard.hpp"
 #include "ai_mirror/core/mountinfo.hpp"
 #include "ai_mirror/core/vfs_util.hpp"
 #include "ai_mirror/security/path_validator.hpp"
@@ -30,17 +31,44 @@ static void chown_path_chain(const fs::path &target_parent,
                              gid_t owner_gid) {
   if (owner_uid == 0 && owner_gid == 0)
     return;
+  if (!runtime_uid_gid_resolvable(owner_uid, owner_gid)) {
+    utils::get_logger()->error(
+        "chown_path_chain: refusing unresolvable uid:gid {}:{} for {}",
+        owner_uid, owner_gid, target_parent.string());
+    return;
+  }
+  if (!is_within_boundary(target_parent, boundary_dir)) {
+    utils::get_logger()->error(
+        "chown_path_chain: boundary {} is not an ancestor of {}; refusing",
+        boundary_dir.string(), target_parent.string());
+    return;
+  }
+  const auto protected_roots = protected_main_home_roots("");
+  if (is_protected_home_root_or_ancestor(boundary_dir, protected_roots)) {
+    utils::get_logger()->error(
+        "chown_path_chain: refusing protected main-user home boundary {}",
+        boundary_dir.string());
+    return;
+  }
+  if (!is_safe_chown_target(target_parent, boundary_dir, owner_uid, owner_gid,
+                            protected_roots)) {
+    utils::get_logger()->error(
+        "chown_path_chain: refusing unsafe chown target {} (boundary {})",
+        target_parent.string(), boundary_dir.string());
+    return;
+  }
 
-  fs::path abs_boundary = fs::weakly_canonical(boundary_dir);
-
-  // Walk from target_parent up, collecting paths to chown
-  // Stop at boundary_dir (do not chown boundary_dir itself or anything above
-  // it)
+  // Walk from target_parent up, collecting paths to chown.
+  // Stop at boundary_dir (do not chown boundary_dir itself or anything above).
   std::vector<fs::path> paths_to_chown;
-  fs::path p = target_parent;
-  while (!p.empty() && p != "/") {
-    if (fs::weakly_canonical(p) == abs_boundary)
-      break;
+  fs::path p = canonical_for_guard(target_parent);
+  const std::string boundary_key = path_key(canonical_for_guard(boundary_dir));
+  while (!p.empty() && p != "/" && path_key(p) != boundary_key) {
+    if (is_protected_home_root_or_ancestor(p, protected_roots)) {
+      utils::get_logger()->error(
+          "chown_path_chain: rejecting protected path {}", p.string());
+      return;
+    }
     struct stat st;
     if (stat(p.c_str(), &st) == 0) {
       // Only add if ownership differs
@@ -87,8 +115,64 @@ bool Graft::execute_mount(const fs::path &source, const fs::path &target,
                           const fs::path &home_dir) {
   std::error_code ec;
   // Determine boundary: stop chown at home_dir, never chown above ai-user home
-  fs::path boundary =
-      home_dir.empty() ? target.parent_path().parent_path() : home_dir;
+  if (home_dir.empty()) {
+    utils::get_logger()->error("execute_mount: refusing mount without explicit "
+                               "home boundary: {} -> {}",
+                               source.string(), target.string());
+    return false;
+  }
+  fs::path boundary = home_dir;
+
+  if (owner_uid != 0 || owner_gid != 0) {
+    if (!runtime_uid_gid_resolvable(owner_uid, owner_gid)) {
+      utils::get_logger()->error(
+          "execute_mount: refusing unresolvable owner {}:{} for {} -> {}",
+          owner_uid, owner_gid, source.string(), target.string());
+      return false;
+    }
+  }
+
+  // Validate before any filesystem mutation (mkdir/chown): target must live
+  // strictly under the AI home boundary and must not be a protected main-user
+  // home root or ancestor, nor equal to the source.
+  const auto protected_roots = protected_main_home_roots("");
+  {
+    const auto validation = security::validate_mount_paths(source, target);
+    if (!validation.safe) {
+      utils::get_logger()->error("Mount validation failed: {}",
+                                 validation.reason);
+      return false;
+    }
+    if (path_key(canonical_for_guard(source)) ==
+        path_key(canonical_for_guard(target))) {
+      utils::get_logger()->error(
+          "execute_mount: refusing source == target after canonicalization: {}",
+          target.string());
+      return false;
+    }
+    if (!is_within_boundary(target, boundary) ||
+        path_key(canonical_for_guard(target)) ==
+            path_key(canonical_for_guard(boundary))) {
+      utils::get_logger()->error(
+          "execute_mount: target {} is outside/equal to boundary {}; refusing",
+          target.string(), boundary.string());
+      return false;
+    }
+    if (is_protected_home_root_or_ancestor(boundary, protected_roots)) {
+      utils::get_logger()->error(
+          "execute_mount: boundary {} is protected main-user home (or "
+          "ancestor); refusing",
+          boundary.string());
+      return false;
+    }
+    if (is_protected_home_root_or_ancestor(target, protected_roots)) {
+      utils::get_logger()->error(
+          "execute_mount: target {} is protected main-user home (or ancestor); "
+          "refusing",
+          target.string());
+      return false;
+    }
+  }
 
   if (!fs::exists(target, ec)) {
     if (fs::is_regular_file(source)) {
@@ -156,10 +240,23 @@ bool Graft::execute_mount(const fs::path &source, const fs::path &target,
     if (!parent.empty()) {
       chown_path_chain(parent, boundary, owner_uid, owner_gid);
     }
-    // Fix target ownership too
+    // Fix target ownership only when target is a plain directory, never when
+    // it is a mount point: a bind mount shares the source inode, so fchown
+    // would silently change the main user's files (2026-12-16 incident).
     struct stat st;
-    if (stat(target.c_str(), &st) == 0 &&
-        (st.st_uid != owner_uid || st.st_gid != owner_gid)) {
+    const bool mounted = is_mounted_live(target);
+    if (!can_chown_existing_target(target, boundary, mounted, owner_uid,
+                                   owner_gid, protected_roots)) {
+      if (mounted) {
+        utils::get_logger()->warn(
+            "execute_mount: skip chown of mounted target {}", target.string());
+      } else {
+        utils::get_logger()->error(
+            "execute_mount: refusing unsafe existing target {} (boundary {})",
+            target.string(), boundary.string());
+      }
+    } else if (stat(target.c_str(), &st) == 0 &&
+               (st.st_uid != owner_uid || st.st_gid != owner_gid)) {
       utils::unique_fd fd(
           open(target.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
       if (fd) {
@@ -173,13 +270,6 @@ bool Graft::execute_mount(const fs::path &source, const fs::path &target,
         }
       }
     }
-  }
-
-  auto validation = security::validate_mount_paths(source, target);
-  if (!validation.safe) {
-    utils::get_logger()->error("Mount validation failed: {}",
-                               validation.reason);
-    return false;
   }
 
   if (read_only) {
@@ -613,6 +703,13 @@ bool Graft::ensure_group_exists(const std::string &groupname) {
 
 bool Graft::set_directory_group(const fs::path &path,
                                 const std::string &groupname) {
+  if (is_protected_home_root_or_ancestor(path, protected_main_home_roots(""))) {
+    utils::get_logger()->error(
+        "set_directory_group: refusing protected main-user home root/ancestor "
+        "{}",
+        path.string());
+    return false;
+  }
   struct group *gr = getgrnam(groupname.c_str());
   if (!gr) {
     utils::get_logger()->error("set_directory_group: group '{}' not found",
@@ -621,7 +718,18 @@ bool Graft::set_directory_group(const fs::path &path,
   }
 
   struct passwd *pw = getpwnam(groupname.c_str());
-  uid_t owner_uid = pw ? pw->pw_uid : static_cast<uid_t>(-1);
+  if (!pw) {
+    utils::get_logger()->error(
+        "set_directory_group: user '{}' not found; refusing fchown", groupname);
+    return false;
+  }
+  if (!runtime_uid_gid_resolvable(pw->pw_uid, gr->gr_gid)) {
+    utils::get_logger()->error(
+        "set_directory_group: unresolvable uid:gid {}:{} for '{}'; refusing",
+        pw->pw_uid, gr->gr_gid, groupname);
+    return false;
+  }
+  uid_t owner_uid = pw->pw_uid;
 
   utils::unique_fd ufd(
       ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
@@ -733,6 +841,12 @@ bool Graft::grant_write_access(const fs::path &path,
   if (!security::validate_mount_source(path)) {
     utils::get_logger()->error(
         "Grant write path rejected (system directory): {}", path.string());
+    return false;
+  }
+  if (is_protected_home_root_or_ancestor(path, protected_main_home_roots(""))) {
+    utils::get_logger()->error(
+        "Grant write path rejected (main-user home root or ancestor): {}",
+        path.string());
     return false;
   }
 

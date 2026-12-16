@@ -30,6 +30,8 @@ public:
   /// @return 命中别名前缀时返回真实路径，否则原样返回
   static fs::path resolve_alias_prefix(const fs::path &p,
                                        const fs::path &alias);
+  /// @return 映射到 AI home 的路径；无法映射（不在 AI home/main_home 下或
+  ///         解析失败）时返回空路径，调用方必须 fail-closed 跳过挂载
   static fs::path to_ai_user_path(const fs::path &main_path,
                                   const std::string &ai_user,
                                   const std::string &main_user,

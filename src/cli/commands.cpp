@@ -2,6 +2,7 @@
 #include "ai_mirror/core/ai_user_hash.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
 
+#include "ai_mirror/core/chown_guard.hpp"
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/core/copy_file.hpp"
 #include "ai_mirror/core/graft.hpp"
@@ -98,6 +99,7 @@ static CommandContext make_context(bool verbose) {
 
 // Forward declaration for use in do_configure's Third pass lambda
 static bool safe_chown_path(const fs::path &p, const std::string &owner);
+static bool safe_chown_single(const fs::path &p, uid_t uid, gid_t gid);
 
 // Recursively sets copied file/dir permissions to 0644/0755. Symlinks are
 // untouched.
@@ -170,36 +172,55 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   if (!mount_only) {
     {
       fs::path mhome = utils::get_home_dir(main_user);
-      fs::path p = fs::absolute(proj);
-      std::vector<fs::path> dirs_to_fix;
-      // 防止无限循环：最多遍历到根目录或最多32层
-      int max_depth = 32;
-      while (p.has_parent_path() && p != mhome && !p.empty() && p != "/" &&
-             --max_depth > 0) {
-        p = p.parent_path();
-        if (p == mhome || p == "/")
-          break;
-        dirs_to_fix.push_back(p);
-      }
-      for (auto &d : dirs_to_fix) {
-        std::error_code ec;
-        auto perms = fs::status(d, ec).permissions();
-        if (ec)
-          continue;
-        if ((perms & fs::perms::group_exec) == fs::perms::none) {
-          auto chgrp = utils::exec_safe({"chgrp", main_user, d.string()});
-          if (chgrp.exit_code == 0) {
-            fs::permissions(d, perms | fs::perms::group_exec, ec);
-            if (!ec) {
-              utils::get_logger()->info(
-                  "Added g+x to {} (group traverse for {})", d.string(),
-                  main_user);
-              fixes++;
+      struct passwd *main_pw = getpwnam(main_user.c_str());
+      if (mhome.empty() || main_pw == nullptr ||
+          !core::runtime_uid_gid_resolvable(main_pw->pw_uid, main_pw->pw_gid)) {
+        utils::get_logger()->error(
+            "Cannot resolve main user '{}' home/uid/gid; skipping project "
+            "parent permission fix",
+            main_user);
+      } else {
+        const auto protected_roots = core::protected_main_home_roots(main_user);
+        fs::path p = fs::absolute(proj);
+        std::vector<fs::path> dirs_to_fix;
+        // 防止无限循环：最多遍历到根目录或最多32层
+        int max_depth = 32;
+        while (p.has_parent_path() && p != mhome && !p.empty() && p != "/" &&
+               --max_depth > 0) {
+          p = p.parent_path();
+          if (p == mhome || p == "/")
+            break;
+          dirs_to_fix.push_back(p);
+        }
+        for (auto &d : dirs_to_fix) {
+          // Only touch directories inside the main-user home boundary; never
+          // chgrp main-home ancestors or unrelated/system directories.
+          if (!core::is_within_boundary(d, mhome) ||
+              core::is_protected_home_root_or_ancestor(d, protected_roots)) {
+            utils::get_logger()->error(
+                "Refusing chgrp of {} outside main-user home boundary {}",
+                d.string(), mhome.string());
+            continue;
+          }
+          std::error_code ec;
+          auto perms = fs::status(d, ec).permissions();
+          if (ec)
+            continue;
+          if ((perms & fs::perms::group_exec) == fs::perms::none) {
+            auto chgrp = utils::exec_safe({"chgrp", main_user, d.string()});
+            if (chgrp.exit_code == 0) {
+              fs::permissions(d, perms | fs::perms::group_exec, ec);
+              if (!ec) {
+                utils::get_logger()->info(
+                    "Added g+x to {} (group traverse for {})", d.string(),
+                    main_user);
+                fixes++;
+              }
+            } else {
+              utils::get_logger()->warn("Failed to chgrp {} to {}: {}",
+                                        d.string(), main_user,
+                                        chgrp.stderr_output);
             }
-          } else {
-            utils::get_logger()->warn("Failed to chgrp {} to {}: {}",
-                                      d.string(), main_user,
-                                      chgrp.stderr_output);
           }
         }
       }
@@ -276,6 +297,12 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
             if (!main_pw) {
               utils::get_logger()->warn("Cannot resolve uid for main user '{}'",
                                         main_user);
+            } else if (!core::runtime_uid_gid_resolvable(main_pw->pw_uid,
+                                                         main_pw->pw_gid)) {
+              utils::get_logger()->error(
+                  "Cannot resolve uid:gid {}:{} for main user '{}'; refusing "
+                  "chown",
+                  main_pw->pw_uid, main_pw->pw_gid, main_user);
             } else {
               auto chown_r =
                   utils::exec_safe({"chown", "-h",
@@ -682,6 +709,21 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
       continue;
     fs::path target = core::PathResolver::to_ai_user_path(source, username,
                                                           main_user, home_dir);
+    if (target.empty()) {
+      utils::get_logger()->error(
+          "Mount plan: cannot map source {} into AI home {}; skipping",
+          source.string(), home_dir);
+      continue;
+    }
+    if (core::is_protected_home_root_or_ancestor(
+            target, core::protected_main_home_roots(main_user)) ||
+        core::path_key(target) == core::path_key(source) ||
+        !core::is_within_boundary(target, home_dir)) {
+      utils::get_logger()->error(
+          "Mount plan: rejecting unsafe target {} for source {} (home {})",
+          target.string(), source.string(), home_dir);
+      continue;
+    }
     const std::string target_key = target.string();
     configured_targets.insert(target_key);
     auto it = plan_index.find(target_key);
@@ -860,35 +902,60 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
       // inode, so chown would silently change the main user's files (and is
       // rejected with EPERM for read-only mounts).  Only the parent path
       // chain under the AI user home needs ownership correction.
-      if (state.uid != 0 || state.gid != 0) {
-        fs::path boundary = home_dir.empty()
-                                ? fs::path(target.parent_path().parent_path())
-                                : fs::path(home_dir);
-        fs::path parent = target.parent_path();
-        if (!parent.empty()) {
-          fs::path p = parent;
-          std::vector<fs::path> to_fix;
-          while (!p.empty() && p != "/" && p != boundary) {
-            struct stat st;
-            if (stat(p.c_str(), &st) == 0 &&
-                (st.st_uid != state.uid || st.st_gid != state.gid)) {
-              to_fix.push_back(p);
+      if ((state.uid != 0 || state.gid != 0) && home_dir.empty()) {
+        utils::get_logger()->error(
+            "Already-mounted {}: empty home boundary, skip ownership fix",
+            target.string());
+      } else if (state.uid != 0 || state.gid != 0) {
+        if (!core::runtime_uid_gid_resolvable(state.uid, state.gid)) {
+          utils::get_logger()->error("Already-mounted {}: unresolvable owner "
+                                     "{}:{}; skip ownership fix",
+                                     target.string(), state.uid, state.gid);
+        } else {
+          const fs::path boundary = fs::path(home_dir);
+          const fs::path parent = target.parent_path();
+          if (!parent.empty() && !core::is_within_boundary(parent, boundary)) {
+            utils::get_logger()->error(
+                "Already-mounted {}: parent {} outside boundary {}; skip",
+                target.string(), parent.string(), boundary.string());
+          } else if (!parent.empty()) {
+            const auto protected_roots =
+                core::protected_main_home_roots(main_user);
+            fs::path p = core::canonical_for_guard(parent);
+            const std::string boundary_key =
+                core::path_key(core::canonical_for_guard(boundary));
+            std::vector<fs::path> to_fix;
+            bool protected_hit = false;
+            while (!p.empty() && p != "/" &&
+                   core::path_key(p) != boundary_key) {
+              if (core::is_protected_home_root_or_ancestor(p,
+                                                           protected_roots)) {
+                protected_hit = true;
+                break;
+              }
+              struct stat st;
+              if (stat(p.c_str(), &st) == 0 &&
+                  (st.st_uid != state.uid || st.st_gid != state.gid)) {
+                to_fix.push_back(p);
+              }
+              p = p.parent_path();
             }
-            p = p.parent_path();
-          }
-          if (!to_fix.empty()) {
-            utils::get_logger()->info(
-                "Fixing ownership for {} intermediate dir(s) under {}",
-                to_fix.size(), parent.string());
-          }
-          for (auto it = to_fix.rbegin(); it != to_fix.rend(); ++it) {
-            auto r = utils::exec_safe(
-                {"chown",
-                 std::to_string(state.uid) + ":" + std::to_string(state.gid),
-                 it->string()});
-            if (r.exit_code == 0) {
-              utils::get_logger()->info("Fixed ownership: {} -> {}:{}",
-                                        it->string(), state.uid, state.gid);
+            if (protected_hit) {
+              utils::get_logger()->error(
+                  "Already-mounted {}: refusing protected path in parent chain",
+                  target.string());
+            } else {
+              if (!to_fix.empty()) {
+                utils::get_logger()->info(
+                    "Fixing ownership for {} intermediate dir(s) under {}",
+                    to_fix.size(), parent.string());
+              }
+              for (auto it = to_fix.rbegin(); it != to_fix.rend(); ++it) {
+                if (safe_chown_single(*it, state.uid, state.gid)) {
+                  utils::get_logger()->info("Fixed ownership: {} -> {}:{}",
+                                            it->string(), state.uid, state.gid);
+                }
+              }
             }
           }
         }
@@ -972,33 +1039,56 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   // Second pass: fix ownership of ALL existing mounts (including those not in
   // current config) This handles the case where mounts were created with an old
   // config and intermediate directories (e.g., .local/) were left as root:root
-  if (state.uid != 0 || state.gid != 0) {
+  if ((state.uid != 0 || state.gid != 0) &&
+      !core::runtime_uid_gid_resolvable(state.uid, state.gid)) {
+    utils::get_logger()->error(
+        "Second pass: refusing unresolvable uid:gid {}:{} for {}; skipping",
+        state.uid, state.gid, username);
+  } else if ((state.uid != 0 || state.gid != 0) && home_dir.empty()) {
+    utils::get_logger()->error(
+        "Second pass: empty home boundary for {}; skipping ownership fix",
+        username);
+  } else if (state.uid != 0 || state.gid != 0) {
     auto all_mounts = ctx.graft->list_mounts(username);
+    const fs::path boundary = fs::path(home_dir);
+    const std::string boundary_key =
+        core::path_key(core::canonical_for_guard(boundary));
+    const auto protected_roots = core::protected_main_home_roots(main_user);
     for (const auto &m : all_mounts) {
-      fs::path boundary = fs::path(home_dir);
       fs::path parent = m.target.parent_path();
-      if (!parent.empty()) {
-        fs::path p = parent;
-        std::vector<fs::path> to_fix;
-        while (!p.empty() && p != "/" && p != boundary) {
-          struct stat st;
-          if (stat(p.c_str(), &st) == 0 &&
-              (st.st_uid != state.uid || st.st_gid != state.gid)) {
-            to_fix.push_back(p);
-          }
-          p = p.parent_path();
+      if (parent.empty() || !core::is_within_boundary(parent, boundary)) {
+        utils::get_logger()->error(
+            "Second pass: parent {} outside boundary {} for {}; skipping",
+            parent.string(), boundary.string(), m.target.string());
+        continue;
+      }
+      fs::path p = core::canonical_for_guard(parent);
+      std::vector<fs::path> to_fix;
+      bool protected_hit = false;
+      while (!p.empty() && p != "/" && core::path_key(p) != boundary_key) {
+        if (core::is_protected_home_root_or_ancestor(p, protected_roots)) {
+          protected_hit = true;
+          break;
         }
-        for (auto it = to_fix.rbegin(); it != to_fix.rend(); ++it) {
-          auto r = utils::exec_safe(
-              {"chown",
-               std::to_string(state.uid) + ":" + std::to_string(state.gid),
-               it->string()});
-          if (r.exit_code == 0) {
-            utils::get_logger()->info(
-                "Fixed ownership for existing mount parent: {} -> {}:{}",
-                it->string(), state.uid, state.gid);
-            fixes++;
-          }
+        struct stat st;
+        if (stat(p.c_str(), &st) == 0 &&
+            (st.st_uid != state.uid || st.st_gid != state.gid)) {
+          to_fix.push_back(p);
+        }
+        p = p.parent_path();
+      }
+      if (protected_hit) {
+        utils::get_logger()->error(
+            "Second pass: refusing protected path in parent chain of {}",
+            m.target.string());
+        continue;
+      }
+      for (auto it = to_fix.rbegin(); it != to_fix.rend(); ++it) {
+        if (safe_chown_single(*it, state.uid, state.gid)) {
+          utils::get_logger()->info(
+              "Fixed ownership for existing mount parent: {} -> {}:{}",
+              it->string(), state.uid, state.gid);
+          fixes++;
         }
       }
     }
@@ -1019,6 +1109,9 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
         continue;
       fs::path target = core::PathResolver::to_ai_user_path(
           *source_opt, username, main_user, home_dir);
+      if (target.empty() || !core::is_within_boundary(target, home_dir)) {
+        continue;
+      }
       configured_mount_targets.insert(target.string());
     }
 
@@ -1084,7 +1177,18 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   // [P1-performance] Skip in mount_only mode — ownership is not a mount
   // concern.
   if (!mount_only) {
-    {
+    if (core::is_protected_home_root_or_ancestor(
+            home_dir, core::protected_main_home_roots(main_user))) {
+      utils::get_logger()->error(
+          "Third pass: refusing protected main-user home root/ancestor {}; "
+          "skipping ownership pass",
+          home_dir);
+    } else if (!core::runtime_uid_gid_resolvable(state.uid, state.gid)) {
+      utils::get_logger()->error(
+          "Third pass: refusing unresolvable uid:gid {}:{} for {}; skipping "
+          "ownership pass",
+          state.uid, state.gid, username);
+    } else {
       fs::path am_status_path = fs::path(home_dir) / ".am_status";
 
       // Get device number of home_dir for mount boundary detection
@@ -1305,6 +1409,14 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
       fs::path auth_keys = ssh_dir / "authorized_keys";
       std::error_code ec;
       struct passwd *ai_pw = getpwnam(username.c_str());
+      if (ai_pw != nullptr &&
+          !core::runtime_uid_gid_resolvable(ai_pw->pw_uid, ai_pw->pw_gid)) {
+        utils::get_logger()->error(
+            "SSH StrictModes: unresolvable uid:gid {}:{} for '{}'; refusing "
+            "fchown",
+            ai_pw->pw_uid, ai_pw->pw_gid, username);
+        ai_pw = nullptr;
+      }
 
       if (fs::exists(ssh_dir, ec) && !ec) {
         // Fix ownership
@@ -1430,12 +1542,16 @@ int cmd_create(const std::string &project_path, bool verbose) {
         return 1;
       }
       struct passwd *pw = getpwnam(main_user.c_str());
-      if (pw) {
+      if (pw && core::runtime_uid_gid_resolvable(pw->pw_uid, pw->pw_gid)) {
         if (chown(proj.c_str(), pw->pw_uid, pw->pw_gid) != 0) {
           utils::get_logger()->warn("auto-create: chown {} to {} failed: {}",
                                     proj.string(), main_user,
                                     safe_strerror(errno));
         }
+      } else if (pw) {
+        utils::get_logger()->error(
+            "auto-create: refusing unresolvable uid:gid {}:{} for '{}'",
+            pw->pw_uid, pw->pw_gid, main_user);
       }
     }
   }
@@ -1499,16 +1615,33 @@ int cmd_create(const std::string &project_path, bool verbose) {
 }
 
 static bool safe_chown_file(const fs::path &p, const std::string &owner) {
+  struct passwd *pw = getpwnam(owner.c_str());
+  if (!pw) {
+    utils::get_logger()->error("safe_chown_file: user '{}' not found", owner);
+    return false;
+  }
+  if (!core::runtime_uid_gid_resolvable(pw->pw_uid, pw->pw_gid)) {
+    utils::get_logger()->error(
+        "safe_chown_file: unresolvable uid:gid {}:{} for '{}'; refusing",
+        pw->pw_uid, pw->pw_gid, owner);
+    return false;
+  }
+  const auto protected_roots = core::protected_main_home_roots("");
+  if (core::is_protected_home_root_or_ancestor(p, protected_roots)) {
+    utils::get_logger()->error(
+        "safe_chown_file: refusing protected main-user home root/ancestor {}",
+        p.string());
+    return false;
+  }
+  if (core::is_mount_point_key(p, core::collect_mount_point_keys())) {
+    utils::get_logger()->warn("safe_chown_file: skip chown of mount point {}",
+                              p.string());
+    return false;
+  }
   int fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW);
   if (fd < 0) {
     utils::get_logger()->error("safe_chown_file: open({}) failed: {}",
                                p.string(), strerror(errno));
-    return false;
-  }
-  struct passwd *pw = getpwnam(owner.c_str());
-  if (!pw) {
-    close(fd);
-    utils::get_logger()->error("safe_chown_file: user '{}' not found", owner);
     return false;
   }
   int ret = fchown(fd, pw->pw_uid, pw->pw_gid);
@@ -1522,6 +1655,25 @@ static bool safe_chown_file(const fs::path &p, const std::string &owner) {
 }
 
 static bool safe_chown_single(const fs::path &p, uid_t uid, gid_t gid) {
+  if (!core::runtime_uid_gid_resolvable(uid, gid)) {
+    utils::get_logger()->error(
+        "safe_chown: refusing unresolvable uid:gid {}:{} for {}", uid, gid,
+        p.string());
+    return false;
+  }
+  const auto protected_roots = core::protected_main_home_roots("");
+  if (core::is_protected_home_root_or_ancestor(p, protected_roots)) {
+    utils::get_logger()->error(
+        "safe_chown: refusing protected main-user home root/ancestor {}",
+        p.string());
+    return false;
+  }
+  const auto mount_points = core::collect_mount_point_keys();
+  if (core::is_mount_point_key(p, mount_points)) {
+    utils::get_logger()->warn("safe_chown: skip chown of mount point {}",
+                              p.string());
+    return false;
+  }
   int fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW);
   if (fd < 0) {
     if (errno == ELOOP) {
@@ -1552,7 +1704,10 @@ static bool safe_chown_single(const fs::path &p, uid_t uid, gid_t gid) {
 // outside the intended subtree because every component is opened relative
 // to its parent directory fd with O_NOFOLLOW (symlinks fail with ELOOP).
 // Symlinks at the leaf are handled with lchown (change the link itself).
-static bool chown_recursive_fd(int dirfd, uid_t uid, gid_t gid, int depth = 0) {
+static bool chown_recursive_fd(int dirfd, uid_t uid, gid_t gid,
+                               const fs::path &dir_path,
+                               const std::unordered_set<std::string> &mounts,
+                               int depth = 0) {
   constexpr int max_depth = 1000;
   if (depth >= max_depth) {
     utils::get_logger()->error("chown_recursive_fd: max depth {} exceeded",
@@ -1573,6 +1728,12 @@ static bool chown_recursive_fd(int dirfd, uid_t uid, gid_t gid, int depth = 0) {
     if (entry->d_name[0] == '.' &&
         (entry->d_name[1] == '\0' ||
          (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
+      continue;
+    }
+    const fs::path child_path = dir_path / entry->d_name;
+    if (mounts.count(core::path_key(child_path)) != 0) {
+      utils::get_logger()->debug(
+          "safe_chown_path: skip chown of mount point {}", child_path.string());
       continue;
     }
 
@@ -1615,7 +1776,7 @@ static bool chown_recursive_fd(int dirfd, uid_t uid, gid_t gid, int depth = 0) {
                                     entry->d_name, strerror(errno));
         }
       }
-      if (!chown_recursive_fd(fd, uid, gid, depth + 1)) {
+      if (!chown_recursive_fd(fd, uid, gid, child_path, mounts, depth + 1)) {
         closedir(d);
         return false;
       }
@@ -1638,7 +1799,9 @@ static bool chown_recursive_fd(int dirfd, uid_t uid, gid_t gid, int depth = 0) {
 // symlinks. Uses fchmodat(AT_SYMLINK_NOFOLLOW) so symlinks are chmod'ed
 // directly, preventing symlink traversal attacks.  Regular files/dirs use
 // fchmod.
-static bool chmod_recursive_fd(int dirfd, mode_t clear_bits) {
+static bool chmod_recursive_fd(int dirfd, mode_t clear_bits,
+                               const fs::path &dir_path,
+                               const std::unordered_set<std::string> &mounts) {
   DIR *d = fdopendir(dirfd);
   if (!d) {
     utils::get_logger()->error("chmod_recursive_fd: fdopendir failed: {}",
@@ -1652,6 +1815,12 @@ static bool chmod_recursive_fd(int dirfd, mode_t clear_bits) {
     if (entry->d_name[0] == '.' &&
         (entry->d_name[1] == '\0' ||
          (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
+      continue;
+    }
+    const fs::path child_path = dir_path / entry->d_name;
+    if (mounts.count(core::path_key(child_path)) != 0) {
+      utils::get_logger()->debug("chmod_recursive_fd: skip mount point {}",
+                                 child_path.string());
       continue;
     }
 
@@ -1702,7 +1871,7 @@ static bool chmod_recursive_fd(int dirfd, mode_t clear_bits) {
             "chmod_recursive_fd: fchmod dir {} failed: {}", entry->d_name,
             strerror(errno));
       }
-      if (!chmod_recursive_fd(fd, clear_bits)) {
+      if (!chmod_recursive_fd(fd, clear_bits, child_path, mounts)) {
         closedir(d);
         return false;
       }
@@ -1731,6 +1900,26 @@ static bool safe_chown_path(const fs::path &p, const std::string &owner) {
     utils::get_logger()->error("safe_chown_path: user '{}' not found", owner);
     return false;
   }
+  if (!core::runtime_uid_gid_resolvable(pw->pw_uid, pw->pw_gid)) {
+    utils::get_logger()->error(
+        "safe_chown_path: unresolvable uid:gid {}:{} for '{}'; refusing",
+        pw->pw_uid, pw->pw_gid, owner);
+    return false;
+  }
+  const auto protected_roots = core::protected_main_home_roots("");
+  if (core::is_protected_home_root_or_ancestor(p, protected_roots)) {
+    utils::get_logger()->error(
+        "safe_chown_path: refusing protected main-user home root/ancestor {}",
+        p.string());
+    return false;
+  }
+  const auto mount_points = core::collect_mount_point_keys();
+  const fs::path canon_root = core::canonical_for_guard(p);
+  if (core::is_mount_point_key(canon_root, mount_points)) {
+    utils::get_logger()->error(
+        "safe_chown_path: skip chown of mount point root {}", p.string());
+    return false;
+  }
 
   int rootfd = open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   if (rootfd < 0) {
@@ -1742,11 +1931,12 @@ static bool safe_chown_path(const fs::path &p, const std::string &owner) {
     return false;
   }
 
-  if (!chown_recursive_fd(rootfd, pw->pw_uid, pw->pw_gid)) {
+  if (!chown_recursive_fd(rootfd, pw->pw_uid, pw->pw_gid, canon_root,
+                          mount_points)) {
     return false;
   }
 
-  int topfd = open(p.c_str(), O_RDONLY | O_DIRECTORY);
+  int topfd = open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   if (topfd >= 0) {
     if (fchown(topfd, pw->pw_uid, pw->pw_gid) != 0) {
       utils::get_logger()->error("safe_chown_path: fchown root {} failed: {}",
@@ -1757,7 +1947,7 @@ static bool safe_chown_path(const fs::path &p, const std::string &owner) {
     close(topfd);
   }
 
-  int chmodfd = open(p.c_str(), O_RDONLY | O_DIRECTORY);
+  int chmodfd = open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   if (chmodfd >= 0) {
     mode_t clear_bits = S_ISUID | S_ISGID;
     struct stat root_st;
@@ -1768,7 +1958,7 @@ static bool safe_chown_path(const fs::path &p, const std::string &owner) {
                                   p.string(), strerror(errno));
       }
     }
-    if (!chmod_recursive_fd(chmodfd, clear_bits)) {
+    if (!chmod_recursive_fd(chmodfd, clear_bits, canon_root, mount_points)) {
       utils::get_logger()->warn(
           "safe_chown_path: chmod_recursive_fd failed for {}", p.string());
     }
@@ -1985,6 +2175,14 @@ int cmd_frz(const std::string &file_path, bool verbose) {
   struct passwd *main_pw = getpwnam(main_user.c_str());
   if (!main_pw) {
     std::cerr << "Cannot resolve main user: " << main_user << std::endl;
+    return 1;
+  }
+  if (!core::runtime_uid_gid_resolvable(main_pw->pw_uid, main_pw->pw_gid)) {
+    utils::get_logger()->error(
+        "cmd_freeze: refusing unresolvable uid:gid {}:{} for '{}'",
+        main_pw->pw_uid, main_pw->pw_gid, main_user);
+    std::cerr << "Cannot resolve uid/gid for main user: " << main_user
+              << std::endl;
     return 1;
   }
 
@@ -2790,6 +2988,14 @@ int cmd_cd(const std::string &path, [[maybe_unused]] bool verbose, bool dry_run,
     fs::path ai_user_target = core::PathResolver::ai_user_access_path(
         matched_target, state->project_path, state->home_dir, ai_user,
         main_user);
+    if (ai_user_target.empty()) {
+      utils::get_logger()->error(
+          "cd: cannot map target {} into AI user {} path; refusing ssh",
+          matched_target.string(), ai_user);
+      std::cerr << "error: cannot map path for AI user " << ai_user << ": "
+                << matched_target.string() << std::endl;
+      return 1;
+    }
     std::string ai_user_target_str = ai_user_target.string();
 
     // 远端命令与 exec_ssh_interactive 共用 build_remote_cmd()，保证
@@ -2909,6 +3115,12 @@ int cmd_health([[maybe_unused]] bool verbose) {
         continue;
       fs::path target = core::PathResolver::to_ai_user_path(
           source, username, main_user, home_dir);
+      if (target.empty() || !core::is_within_boundary(target, home_dir)) {
+        utils::get_logger()->error(
+            "health: cannot map source {} into AI home {}; skipping",
+            source.string(), home_dir);
+        continue;
+      }
       targets.insert(target.string());
     }
     user_configured_targets[username] = std::move(targets);

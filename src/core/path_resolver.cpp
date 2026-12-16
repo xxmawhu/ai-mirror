@@ -101,12 +101,18 @@ fs::path PathResolver::to_ai_user_path(const fs::path &main_path,
                                        const std::string &ai_user,
                                        const std::string &main_user,
                                        const fs::path &ai_user_home) {
+  if (main_path.empty()) {
+    return {};
+  }
   std::string main_home = utils::get_effective_home();
   if (main_home.empty()) {
     main_home = utils::get_home_dir(main_user);
   }
   std::string ai_home = ai_user_home.empty() ? utils::get_home_dir(ai_user)
                                              : ai_user_home.string();
+  if (ai_home.empty()) {
+    return {};
+  }
 
   const std::string main_str = path_key(main_path);
 
@@ -131,7 +137,10 @@ fs::path PathResolver::to_ai_user_path(const fs::path &main_path,
     return fs::path(ai_home) / relative;
   }
 
-  return main_path;
+  // Fail-closed: 路径既不在 AI home 也不在 main_home 下时拒绝映射。
+  // 2026-12-16 事故：回退返回 main_path 使 mount target == source，后续
+  // execute_mount 对 target/source 及父链执行 chown，误改主用户 home 属主。
+  return {};
 }
 
 fs::path PathResolver::ai_user_access_path(const fs::path &target,

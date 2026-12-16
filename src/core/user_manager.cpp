@@ -3,6 +3,7 @@
 #include "ai_mirror/core/ai_user_hash.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/ai_user_index.hpp"
+#include "ai_mirror/core/chown_guard.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/vfs_util.hpp"
 #include "ai_mirror/security/path_validator.hpp"
@@ -127,24 +128,43 @@ void UserManager::fix_home_dir_permissions(const fs::path &home_dir,
   // g+w is stripped later for sshd StrictModes compatibility when needed.
 
   // chgrp to main user's primary group (for read access via group
-  // membership)
+  // membership). Fail-closed: never fall back to a raw numeric gid and never
+  // touch the main user's home root or its ancestors.
+  if (is_protected_home_root_or_ancestor(home_dir,
+                                         protected_main_home_roots(""))) {
+    utils::get_logger()->error(
+        "fix_home_dir_permissions: refusing protected path {}",
+        home_dir.string());
+    return;
+  }
   struct passwd *main_pw = getpwnam(main_user.c_str());
-  if (main_pw) {
-    struct group *main_grp = getgrgid(main_pw->pw_gid);
-    std::string main_group_name =
-        main_grp ? main_grp->gr_name : std::to_string(main_pw->pw_gid);
-    auto chgrp_result =
-        utils::exec_safe({"chgrp", main_group_name, home_dir.string()});
-    if (chgrp_result.exit_code != 0) {
-      // [log-review] 降级为 warning: chgrp 失败不影响 ai-user 正常使用
-      utils::get_logger()->warn("Failed to chgrp '{}' to '{}': {}",
-                                home_dir.string(), main_group_name,
-                                chgrp_result.stderr_output);
-    } else {
-      utils::get_logger()->info(
-          "Changed group of '{}' to '{}' (main user can read via group)",
-          home_dir.string(), main_group_name);
-    }
+  if (!main_pw) {
+    utils::get_logger()->error(
+        "fix_home_dir_permissions: main user '{}' not resolvable; skipping",
+        main_user);
+    return;
+  }
+  struct group *main_grp = getgrgid(main_pw->pw_gid);
+  if (!main_grp || !main_grp->gr_name || main_grp->gr_name[0] == '\0' ||
+      !runtime_uid_gid_resolvable(main_pw->pw_uid, main_pw->pw_gid)) {
+    utils::get_logger()->error(
+        "fix_home_dir_permissions: refusing unresolvable uid:gid {}:{} for "
+        "'{}'; skipping",
+        main_pw->pw_uid, main_pw->pw_gid, main_user);
+    return;
+  }
+  std::string main_group_name = main_grp->gr_name;
+  auto chgrp_result =
+      utils::exec_safe({"chgrp", main_group_name, home_dir.string()});
+  if (chgrp_result.exit_code != 0) {
+    // [log-review] 降级为 warning: chgrp 失败不影响 ai-user 正常使用
+    utils::get_logger()->warn("Failed to chgrp '{}' to '{}': {}",
+                              home_dir.string(), main_group_name,
+                              chgrp_result.stderr_output);
+  } else {
+    utils::get_logger()->info(
+        "Changed group of '{}' to '{}' (main user can read via group)",
+        home_dir.string(), main_group_name);
   }
 }
 

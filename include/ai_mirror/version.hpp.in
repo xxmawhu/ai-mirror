@@ -8,6 +8,18 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-16 (修复 10020005 越界 chown 事故：新增
+//               core/chown_guard.hpp 统一守卫（protected 主用户 home 根/祖先、
+//               boundary 包含校验、运行期 uid/gid 解析、mountinfo 挂载点跳过）；
+//               PathResolver::to_ai_user_path 失配返回空并由调用方 fail-closed
+//               跳过；Graft::execute_mount 在任何 mkdir/chown 前完成
+//               validate_mount_paths/boundary/protected/uid-gid 校验，已挂载
+//               target 禁止 fchown；chown_path_chain、do_configure 已挂载与
+//               Second/Third pass、safe_chown_*、chown_recursive_fd、
+//               chmod_recursive_fd、set_directory_group、
+//               fix_home_dir_permissions、grant_write_access 全部 fail-closed；
+//               新增 tests/unit/test_chown_guard.cpp 并接入 CMakeLists)
+//
 // Last updated: 2026-12-15 (copy_files 保护集合与配置解耦：新增
 //               ConfigParser::platform_copy_files() 固定入口文件集
 //               （.bashrc/.bash_profile/.hushlogin/.gitconfig/.git-complete.sh），

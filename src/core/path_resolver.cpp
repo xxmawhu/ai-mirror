@@ -106,10 +106,6 @@ fs::path PathResolver::to_ai_user_path(const fs::path &main_path,
   if (main_path.empty()) {
     return {};
   }
-  std::string main_home = utils::get_effective_home();
-  if (main_home.empty()) {
-    main_home = utils::get_home_dir(main_user);
-  }
   // 主用户 home 可能以软链形式存在（如 /home/maxx ->
   // /mnt/beegfs_data/usr/maxx），而配置里的路径由 PathResolver::resolve()
   // 解析成真实路径。两者做纯词法比较会失配，导致 ~/.config 等项被

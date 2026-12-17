@@ -15,8 +15,7 @@ namespace ai_mirror::core {
 bool main_user_can_use_dir(const fs::path &dir, const std::string &main_user,
                            std::string *reason);
 
-/// 判断主用户能否遍历到目录（每层目录都需要执行位 x），不要求写权限。
-/// 用于 update：项目目录属主为 ai-user，主用户只需能进入即可。
+/// 判断主用户能否遍历到目录（每层目录只需要执行位 x）。
 /// @param dir 目标目录（必须已存在）
 /// @param main_user 主用户名
 /// @param reason 不具备权限时写入原因（可为空）

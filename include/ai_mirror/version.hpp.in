@@ -8,6 +8,11 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-17 (code review：删除 to_ai_user_path 中未使用的
+//               main_home 变量；create 前置校验恢复「已存在→仅需可进入」，
+//               避免重复 create 被 ai-user 属主目录的写校验误拒；头文件
+//               注释去背景句；实现注释统一 /ai/ 路径表述)
+//
 // Last updated: 2026-12-17 (update 破坏性权限回退：删除 do_configure 祖先
 //               目录 chgrp/g+x 与主用户 home 一级目录 g+w 剥离、删除主用户
 //               组别增删（usermod -aG）；新增 core/dir_access 前置校验

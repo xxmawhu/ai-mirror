@@ -1309,13 +1309,18 @@ int cmd_create(const std::string &project_path, bool verbose) {
   std::string main_user = utils::get_effective_username();
 
   // Precondition: the main user must be able to traverse to the project path
-  // and create sub-directories there (or in the nearest existing ancestor when
-  // the project does not exist yet).  am never chgrp/chmod's upper/ancestor
-  // directories to manufacture that access; operations grants it via group
-  // membership or permissions.
+  // and, when the project still has to be created, create it there.  am never
+  // chgrp/chmod's upper/ancestor directories to manufacture that access;
+  // operations grants it via group membership or permissions.
   {
+    std::error_code pre_ec;
+    const bool proj_exists = fs::exists(proj, pre_ec);
     std::string access_reason;
-    if (!core::main_user_can_create_under(proj, main_user, &access_reason)) {
+    const bool ok =
+        proj_exists
+            ? core::main_user_can_traverse(proj, main_user, &access_reason)
+            : core::main_user_can_create_under(proj, main_user, &access_reason);
+    if (!ok) {
       std::cerr << "Cannot create project " << proj.string() << ": "
                 << access_reason << std::endl;
       std::cerr << "  am does not modify parent/upper directory permissions."

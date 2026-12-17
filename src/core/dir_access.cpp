@@ -1,9 +1,9 @@
 // DESIGN BACKGROUND
 // do_configure 曾在 am create / am update 时向上遍历项目路径，把项目之上
 // 每一层目录 chgrp 到主用户主组并补 g+x。项目放在主用户 home 之外（如
-// /home/ai-workspace/<project>）时，这会把 /home、/home/ai-workspace 等
-// 系统/共享目录纳入修改范围，日志刷出 "Refusing chgrp ... outside main-user
-// home boundary"，且一旦越界成功就是破坏性变更。
+// /ai/<project>）时，这会把 /ai、/home 等系统/共享目录纳入修改范围，日志
+// 刷出 "Refusing chgrp ... outside main-user home boundary"，且一旦越界成功
+// 就是破坏性变更。
 //
 // DESIGN RATIONALE
 // 1. 上层目录属主/权限属运维与主用户职责，am 只校验前提、不修改。
@@ -14,9 +14,9 @@
 //
 // EVIDENCE
 // 2026-12-17 cumpute-server-98-6 用户执行 `am update check-am`（项目位于
-// /home/ai-workspace/agent-project-workflow/check-am，主用户 home 为
-// /home/maxx）时，向上遍历触碰 /home/ai-workspace、/home 并输出
-// "Refusing chgrp ... outside main-user home boundary" 错误。
+// /ai/agent-project-workflow/check-am，主用户 home 为 /home/maxx）时，向上
+// 遍历触碰 /ai、/home 并输出 "Refusing chgrp ... outside main-user home
+// boundary" 错误。
 
 #include "ai_mirror/core/dir_access.hpp"
 

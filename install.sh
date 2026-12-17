@@ -928,8 +928,9 @@ SUDOERS
 	#   1) 存在性：读规则文件核对 **裸命令** 行（2026-08-30 起规则为
 	#      `... NOPASSWD: <bin>` 无子命令后缀 —— 带后缀只匹配"恰好该参数串"，
 	#      带实参调用回退密码，见 issue ai-mirror-ALL-root-NOPASSWD-usr-local-bi）
-	#   2) 终极裁决：实际执行 `sudo -n -u root <bin> health`（health 只读无副作用、
-	#      白名单内），sudo -n 强制非交互 —— 免密生效 exit 0；被遮蔽/无规则报
+	#   2) 终极裁决：实际执行 `sudo -n -u root <bin> health`（白名单内、非交互；
+	#      health 只检查挂载，root 下按 mountinfo 回写 .am_status.mounts（内容
+	#      不变不写），不修改任何权限），sudo -n 强制非交互 —— 免密生效 exit 0；被遮蔽/无规则报
 	#      password 类错误 exit 非 0。这是 sudo 真实按 last-match 裁决的第一手验证。
 	# 输出文本含 NOPASSWD 目标片段（rg 优先，缺失降级 grep）
 	_has_np_txt() {

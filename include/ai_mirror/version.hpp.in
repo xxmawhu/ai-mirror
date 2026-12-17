@@ -8,6 +8,10 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-17 (上层权限严格只读：删除 rebuild_state 与既有 AI
+//               home 的 chown 回写，属主不匹配只写 debug；新目录创建时 chown
+//               保留。install.sh 注释同步 health 探测会回写 .am_status.mounts)
+//
 // Last updated: 2026-12-17 (挂载回归补充：现场真实路径对（target 已存在）
 //               断言 validate_mount_paths 返回安全)
 //

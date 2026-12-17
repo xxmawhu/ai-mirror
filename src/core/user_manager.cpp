@@ -776,17 +776,31 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
     info->path_hash = path_hash;
     info->home_dir = home_dir.string();
     // The user may outlive its home directory (manual cleanup).  Recreate it
-    // when missing and always keep the directory itself owned by the AI user
-    // so the state ownership check passes.
+    // when missing; only a directory created here is chowned (new directory,
+    // not an existing upper level).  An existing AI home is an upper
+    // directory: am never changes its ownership (用户 2026-12-17 指令), and a
+    // mismatch is reported at debug level only.
     std::error_code home_ec;
-    if (!fs::exists(home_dir, home_ec)) {
+    const bool home_existed = fs::exists(home_dir, home_ec);
+    if (!home_existed && !home_ec) {
       fs::create_directories(home_dir, home_ec);
     }
     if (!home_ec) {
       struct passwd *pw = getpwnam(username.c_str());
-      if (pw && ::chown(home_dir.c_str(), pw->pw_uid, pw->pw_gid) != 0) {
-        utils::get_logger()->warn("Failed to chown home {}: {}",
-                                  home_dir.string(), strerror(errno));
+      if (pw && !home_existed) {
+        if (::chown(home_dir.c_str(), pw->pw_uid, pw->pw_gid) != 0) {
+          utils::get_logger()->debug("chown of new home {} failed: {}",
+                                     home_dir.string(), strerror(errno));
+        }
+      } else if (pw) {
+        struct stat home_st;
+        if (::stat(home_dir.c_str(), &home_st) == 0 &&
+            (home_st.st_uid != pw->pw_uid || home_st.st_gid != pw->pw_gid)) {
+          utils::get_logger()->debug(
+              "existing AI home {} left untouched (owner {}:{} != {}:{})",
+              home_dir.string(), home_st.st_uid, home_st.st_gid, pw->pw_uid,
+              pw->pw_gid);
+        }
       }
     } else {
       utils::get_logger()->error("Failed to create home {}: {}",
@@ -1511,31 +1525,13 @@ bool UserManager::rebuild_state(const fs::path &home_dir,
     return false;
   }
 
-  // 5. Fix home_dir ownership if it doesn't match the AI user
-  //    (e.g. accidentally chowned to main user, or after user re-creation).
-  //    chown requires root — skip with warning if not running as root.
-  //    Only the directory itself is chowned, not its contents.
-  if (geteuid() == 0) {
-    struct stat dst_st;
-    if (::stat(home_dir.c_str(), &dst_st) == 0 && dst_st.st_uid != info.uid) {
-      if (::chown(home_dir.c_str(), info.uid, info.gid) == 0) {
-        utils::get_logger()->info(
-            "rebuild_state: fixed home_dir ownership {} -> {}:{}",
-            home_dir.string(), info.uid, info.gid);
-      } else {
-        utils::get_logger()->warn("rebuild_state: cannot chown {} to {}:{}: {}",
-                                  home_dir.string(), info.uid, info.gid,
-                                  strerror(errno));
-      }
-    }
-  } else {
-    struct stat dst_st;
-    if (::stat(home_dir.c_str(), &dst_st) == 0 && dst_st.st_uid != info.uid) {
-      utils::get_logger()->warn(
-          "rebuild_state: would chown {} (uid={} != expected {}), "
-          "but not running as root",
-          home_dir.string(), dst_st.st_uid, info.uid);
-    }
+  // 5. AI home ownership is intentionally NOT touched (用户 2026-12-17 指令：
+  //    上层目录的属主/组/权限一律不修改，权限不满足只写 debug、不打印提示).
+  struct stat dst_st;
+  if (::stat(home_dir.c_str(), &dst_st) == 0 && dst_st.st_uid != info.uid) {
+    utils::get_logger()->debug(
+        "rebuild_state: home {} owner {} != {}; left untouched",
+        home_dir.string(), dst_st.st_uid, info.uid);
   }
 
   // 6. Verify the written file is readable

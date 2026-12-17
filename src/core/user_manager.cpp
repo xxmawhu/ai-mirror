@@ -484,9 +484,13 @@ bool UserManager::execute_useradd(const std::string &username,
   }
 
   // Login defaults may disable home creation; create it explicitly so the
-  // state file and SSH material have a writable owner.
+  // state file and SSH material have a writable owner.  Only a directory
+  // created here is chowned: an existing AI home is an upper directory and am
+  // never changes its ownership (用户 2026-12-17 指令), a mismatch is debug
+  // only.
   std::error_code home_ec;
-  if (!fs::exists(home_dir, home_ec)) {
+  const bool home_existed = fs::exists(home_dir, home_ec);
+  if (!home_existed && !home_ec) {
     fs::create_directories(home_dir, home_ec);
   }
   if (home_ec) {
@@ -494,10 +498,20 @@ bool UserManager::execute_useradd(const std::string &username,
                                home_dir.string(), home_ec.message());
     return false;
   }
-  if (::chown(home_dir.c_str(), uid, gid) != 0) {
-    utils::get_logger()->error("Failed to chown home {}: {}", home_dir.string(),
-                               strerror(errno));
-    return false;
+  if (!home_existed) {
+    if (::chown(home_dir.c_str(), uid, gid) != 0) {
+      utils::get_logger()->error("Failed to chown new home {}: {}",
+                                 home_dir.string(), strerror(errno));
+      return false;
+    }
+  } else {
+    struct stat home_st;
+    if (::stat(home_dir.c_str(), &home_st) == 0 &&
+        (home_st.st_uid != uid || home_st.st_gid != gid)) {
+      utils::get_logger()->debug(
+          "existing AI home {} left untouched (owner {}:{} != {}:{})",
+          home_dir.string(), home_st.st_uid, home_st.st_gid, uid, gid);
+    }
   }
 
   // Home directory mode stays at the system default (see root.md §2 design

@@ -8,6 +8,9 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-17 (新建用户路径同样只对本次创建的 home chown，
+//               既有 AI home 一律不改属主、仅 debug；上层权限全链路只读)
+//
 // Last updated: 2026-12-17 (上层权限严格只读：删除 rebuild_state 与既有 AI
 //               home 的 chown 回写，属主不匹配只写 debug；新目录创建时 chown
 //               保留。install.sh 注释同步 health 探测会回写 .am_status.mounts)

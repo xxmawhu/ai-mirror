@@ -37,6 +37,18 @@ public:
                                   const std::string &main_user,
                                   const fs::path &ai_user_home = {});
 
+  /// 映射挂载来源到 AI home，真实路径映射失败时回退到配置声明路径。
+  /// @param resolved 来源的真实路径（软链已解析）
+  /// @param declared 配置中声明的路径（~ 已展开）
+  /// @param ai_user AI 用户登录名
+  /// @param main_user 主用户登录名
+  /// @param ai_user_home AI 用户 home 目录
+  /// @return 映射到 AI home 的路径；均无法映射时返回空路径
+  static fs::path to_ai_user_path_with_declared(
+      const fs::path &resolved, const fs::path &declared,
+      const std::string &ai_user, const std::string &main_user,
+      const fs::path &ai_user_home = {});
+
   /// 计算 AI 用户访问目标路径时的实际可见路径。
   /// @param target 主用户视角的目标绝对路径
   /// @param project_path 项目根路径，空表示未知

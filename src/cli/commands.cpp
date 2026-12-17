@@ -496,8 +496,8 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
     fs::path source = *source_opt;
     if (!fs::exists(source))
       continue;
-    fs::path target = core::PathResolver::to_ai_user_path(source, username,
-                                                          main_user, home_dir);
+    fs::path target = core::PathResolver::to_ai_user_path_with_declared(
+        source, spec.path, username, main_user, home_dir);
     if (target.empty()) {
       utils::get_logger()->error(
           "Mount plan: cannot map source {} into AI home {}; skipping",
@@ -896,8 +896,8 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
       auto source_opt = core::PathResolver::resolve(spec.path.string());
       if (!source_opt)
         continue;
-      fs::path target = core::PathResolver::to_ai_user_path(
-          *source_opt, username, main_user, home_dir);
+      fs::path target = core::PathResolver::to_ai_user_path_with_declared(
+          *source_opt, spec.path, username, main_user, home_dir);
       if (target.empty() || !core::is_within_boundary(target, home_dir)) {
         continue;
       }
@@ -2925,8 +2925,8 @@ int cmd_health([[maybe_unused]] bool verbose) {
       fs::path source = *source_opt;
       if (!fs::exists(source))
         continue;
-      fs::path target = core::PathResolver::to_ai_user_path(
-          source, username, main_user, home_dir);
+      fs::path target = core::PathResolver::to_ai_user_path_with_declared(
+          source, spec.path, username, main_user, home_dir);
       if (target.empty() || !core::is_within_boundary(target, home_dir)) {
         utils::get_logger()->error(
             "health: cannot map source {} into AI home {}; skipping",

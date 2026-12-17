@@ -8,6 +8,12 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-17 (挂载来源映射：新增 to_ai_user_path_with_declared，
+//               真实路径映射失败时用配置声明路径推导 AI home 落点，修复
+//               home 子目录为软链（~/.config -> /mnt/...）时
+//               "cannot map source ... skipping"；挂载计划/陈旧清理/健康
+//               检查三处调用点统一；新增 test_cd_path_mapping 回退用例)
+//
 // Last updated: 2026-12-17 (code review：删除 to_ai_user_path 中未使用的
 //               main_home 变量；create 前置校验恢复「已存在→仅需可进入」，
 //               避免重复 create 被 ai-user 属主目录的写校验误拒；头文件

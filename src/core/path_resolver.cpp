@@ -191,6 +191,25 @@ fs::path PathResolver::to_ai_user_path(const fs::path &main_path,
   return {};
 }
 
+fs::path PathResolver::to_ai_user_path_with_declared(
+    const fs::path &resolved, const fs::path &declared,
+    const std::string &ai_user, const std::string &main_user,
+    const fs::path &ai_user_home) {
+  // 主用户 home 的子目录可能是软链（如 /home/maxx/.config ->
+  // /mnt/beegfs_data/usr/maxx/.config）。挂载来源经 resolve() 解析后落在
+  // home 之外，无法直接映射；此时用配置中声明的路径（仍在 home 下）
+  // 推导 AI home 内的落点，覆盖 "cannot map source ... skipping"
+  // （2026-12-17 cumpute-server-98-6 实测）。
+  fs::path target = to_ai_user_path(resolved, ai_user, main_user, ai_user_home);
+  if (!target.empty()) {
+    return target;
+  }
+  if (declared.empty() || path_key(declared) == path_key(resolved)) {
+    return {};
+  }
+  return to_ai_user_path(declared, ai_user, main_user, ai_user_home);
+}
+
 fs::path PathResolver::ai_user_access_path(const fs::path &target,
                                            const fs::path &project_path,
                                            const fs::path &home_dir,

@@ -9,6 +9,8 @@
 // - Commit hook checks if version.hpp.in changed since last commit
 //
 // Last updated: 2026-12-17 (挂载来源映射：新增 to_ai_user_path_with_declared，
+//               测试补真实布局用例：/home/maxx/.config 软链目标在 home 外时
+//               仍映射到 AI home 的 .config；
 //               真实路径映射失败时用配置声明路径推导 AI home 落点，修复
 //               home 子目录为软链（~/.config -> /mnt/...）时
 //               "cannot map source ... skipping"；挂载计划/陈旧清理/健康

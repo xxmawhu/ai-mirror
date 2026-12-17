@@ -4,9 +4,11 @@
 #include "ai_mirror/core/path_key.hpp"
 #include "ai_mirror/utils/shell.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace ai_mirror::core {
 
@@ -109,17 +111,37 @@ fs::path PathResolver::to_ai_user_path(const fs::path &main_path,
     main_home = utils::get_home_dir(main_user);
   }
   // 主用户 home 可能以软链形式存在（如 /home/maxx ->
-  // /mnt/beegfs_data/usr/maxx）， 而配置里的路径由 PathResolver::resolve()
-  // 解析成真实路径。两者做纯词法 比较会失配，导致 ~/.config 等项被“cannot map
-  // source ... into AI home” 跳过（2026-12-17 cumpute-server-98-6
-  // 实测）。这里统一解析为真实路径， 只做路径归一，不改变任何文件。
-  {
-    std::error_code home_ec;
-    const fs::path canonical_home = fs::canonical(main_home, home_ec);
-    if (!home_ec && !canonical_home.empty()) {
-      main_home = canonical_home.string();
+  // /mnt/beegfs_data/usr/maxx），而配置里的路径由 PathResolver::resolve()
+  // 解析成真实路径。两者做纯词法比较会失配，导致 ~/.config 等项被
+  // "cannot map source ... into AI home" 跳过（2026-12-17
+  // cumpute-server-98-6 实测）。这里收集所有候选 home 形态（passwd、
+  // 有效 home、$HOME 及其 canonical 形式），取最长匹配；只做路径归一，
+  // 不修改任何文件。
+  std::vector<std::string> home_candidates;
+  auto add_home_candidate = [&home_candidates](const std::string &raw) {
+    if (raw.empty()) {
+      return;
     }
+    if (std::find(home_candidates.begin(), home_candidates.end(), raw) ==
+        home_candidates.end()) {
+      home_candidates.push_back(raw);
+    }
+    std::error_code home_ec;
+    const fs::path canonical_home = fs::canonical(raw, home_ec);
+    if (!home_ec && !canonical_home.empty()) {
+      const std::string canonical_str = canonical_home.string();
+      if (std::find(home_candidates.begin(), home_candidates.end(),
+                    canonical_str) == home_candidates.end()) {
+        home_candidates.push_back(canonical_str);
+      }
+    }
+  };
+  add_home_candidate(utils::get_effective_home());
+  add_home_candidate(utils::get_home_dir(main_user));
+  if (const char *env_home = std::getenv("HOME"); env_home != nullptr) {
+    add_home_candidate(env_home);
   }
+
   std::string ai_home = ai_user_home.empty() ? utils::get_home_dir(ai_user)
                                              : ai_user_home.string();
   if (ai_home.empty()) {
@@ -147,9 +169,20 @@ fs::path PathResolver::to_ai_user_path(const fs::path &main_path,
     return main_path;
   }
 
-  // Otherwise, compute relative path from main_home and append to ai_home
-  if (!main_home.empty() && path_is_under(main_path, main_home)) {
-    std::string relative = main_str.substr(path_key(main_home).size());
+  // Otherwise, compute relative path from the longest matching home candidate
+  // and append it to ai_home.
+  std::string best_home;
+  for (const auto &candidate : home_candidates) {
+    if (!path_is_under(main_path, candidate)) {
+      continue;
+    }
+    if (best_home.empty() ||
+        path_key(candidate).size() > path_key(best_home).size()) {
+      best_home = candidate;
+    }
+  }
+  if (!best_home.empty()) {
+    std::string relative = main_str.substr(path_key(best_home).size());
     if (!relative.empty() && relative.front() == '/') {
       relative.erase(0, 1);
     }

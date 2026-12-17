@@ -13,7 +13,8 @@
 //               组别增删（usermod -aG）；新增 core/dir_access 前置校验
 //               （create 可创建、update 可进入且所在目录可创建），不满足
 //               fail-closed；ensure_copy 增加 mtime 比对 + futimens（日期或
-//               内容变化即重复制）；to_ai_user_path 归一化 home 软链路径；
+//               内容变化即重复制）；to_ai_user_path 归一化 home 软链路径
+//               （passwd/有效 home/$HOME 及 canonical 候选取最长匹配）；
 //               新增 cmd_update_all（am update-all）；新增
 //               tests/unit/test_dir_access.cpp 并扩展 test_copy_file mtime 用例)
 //

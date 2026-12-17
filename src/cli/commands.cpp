@@ -224,10 +224,9 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
       }
     }
 
-    // Fix AM home directory permissions for collaboration
-    // This allows main user to create sub-projects inside AM home
-    core::UserManager::fix_home_dir_permissions(home_dir, main_user);
-    fixes++; // Count as a fix even if permissions were already correct
+    // AI home permissions are left untouched (no chgrp/chmod): the AI home is
+    // an upper directory owned by operations; am only validates preconditions.
+    // Nothing is counted as "fixed" here (removed the unconditional chgrp).
 
     // Main user's own group memberships are owned by operations: am never
     // adds or removes the main user from any group here.  Only the AI user's

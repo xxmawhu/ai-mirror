@@ -3,7 +3,6 @@
 #include "ai_mirror/core/ai_user_hash.hpp"
 #include "ai_mirror/core/ai_user_home.hpp"
 #include "ai_mirror/core/ai_user_index.hpp"
-#include "ai_mirror/core/chown_guard.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/vfs_util.hpp"
 #include "ai_mirror/security/path_validator.hpp"
@@ -15,7 +14,6 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
-#include <grp.h>
 #include <nlohmann/json.hpp>
 #include <pwd.h>
 #include <sstream>
@@ -121,52 +119,19 @@ static std::string make_state_content(const UserInfo &info,
   return j.dump(2) + "\n";
 }
 
-void UserManager::fix_home_dir_permissions(const fs::path &home_dir,
-                                           const std::string &main_user) {
-  // Home directory mode is left at the system default (useradd's value);
-  // am does not chmod it.  Only the group owner is normalised below.
-  // g+w is stripped later for sshd StrictModes compatibility when needed.
-
-  // chgrp to main user's primary group (for read access via group
-  // membership). Fail-closed: never fall back to a raw numeric gid and never
-  // touch the main user's home root or its ancestors.
-  if (is_protected_home_root_or_ancestor(home_dir,
-                                         protected_main_home_roots(""))) {
-    utils::get_logger()->error(
-        "fix_home_dir_permissions: refusing protected path {}",
-        home_dir.string());
-    return;
-  }
-  struct passwd *main_pw = getpwnam(main_user.c_str());
-  if (!main_pw) {
-    utils::get_logger()->error(
-        "fix_home_dir_permissions: main user '{}' not resolvable; skipping",
-        main_user);
-    return;
-  }
-  struct group *main_grp = getgrgid(main_pw->pw_gid);
-  if (!main_grp || !main_grp->gr_name || main_grp->gr_name[0] == '\0' ||
-      !runtime_uid_gid_resolvable(main_pw->pw_uid, main_pw->pw_gid)) {
-    utils::get_logger()->error(
-        "fix_home_dir_permissions: refusing unresolvable uid:gid {}:{} for "
-        "'{}'; skipping",
-        main_pw->pw_uid, main_pw->pw_gid, main_user);
-    return;
-  }
-  std::string main_group_name = main_grp->gr_name;
-  auto chgrp_result =
-      utils::exec_safe({"chgrp", main_group_name, home_dir.string()});
-  if (chgrp_result.exit_code != 0) {
-    // [log-review] 降级为 warning: chgrp 失败不影响 ai-user 正常使用
-    utils::get_logger()->warn("Failed to chgrp '{}' to '{}': {}",
-                              home_dir.string(), main_group_name,
-                              chgrp_result.stderr_output);
-  } else {
-    utils::get_logger()->info(
-        "Changed group of '{}' to '{}' (main user can read via group)",
-        home_dir.string(), main_group_name);
-  }
-}
+// AI home / project directory permissions are never modified.
+// DECISION: am does not chgrp or chmod the AI home (or the project directory)
+//           at all; it only validates the preconditions it actually needs.
+// REASON:   upper directory ownership is owned by operations/main user.  The
+//           previous chgrp to the main user's primary group ran on every
+//           `am update`, printed "Changed group of ...", and contradicted
+//           root.md §2 设计原则 ("AI 用户 home 目录权限保持系统默认").  Main
+//           user collaboration is via SSH (root.md §2 AI 用户操作铁律), not via
+//           the AI home's group bits; useradd's default 0755 already allows
+//           reads.
+// EVIDENCE: 2026-12-17 user directive "不修改上层的权限，这个需要严格禁止"
+//           after `am update monitor-tick-data-2612` on compute-server-98-7
+//           kept printing "Changed group of '/home/ai_ad53t0jm57s7' to 'maxx'".
 
 // Validate that .am_status fields are safe for root-level operations.
 // This runs BEFORE any chown/chgrp/mount operations that use these values.
@@ -730,10 +695,9 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
         utils::get_logger()->info(
             "User already exists (state file matches): {} (uid={})",
             state->username, state->uid);
-        // Fix permissions for the existing AI user home.
         fs::path existing_home =
             state->home_dir.empty() ? state_home : fs::path(state->home_dir);
-        fix_home_dir_permissions(existing_home, main_user);
+        // No chgrp/chmod here: AI home permissions stay at the system default.
 
         // Repair state files written before project_path/path_hash were
         // persisted: read_state backfills project_path from home_dir, which
@@ -773,7 +737,6 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
       utils::get_logger()->info(
           "Recovered existing legacy user: {} (uid={}), wrote state file",
           existing->username, existing->uid);
-      fix_home_dir_permissions(abs_proj, main_user);
       register_project_index(abs_proj, proj, existing->username);
       return *existing;
     }
@@ -843,7 +806,6 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
     utils::get_logger()->info(
         "User already exists: {} (uid={}), wrote state file", info->username,
         info->uid);
-    fix_home_dir_permissions(home_dir, main_user);
     register_project_index(abs_proj, proj, info->username);
     return *info;
   }
@@ -866,9 +828,8 @@ UserInfo UserManager::create_ai_user(const std::string &project_path) {
             err,       {}};
   }
 
-  // Change home_dir group to main user's primary group and add group write
-  // so that main user can create sub-projects inside AM home
-  fix_home_dir_permissions(home_dir, main_user);
+  // No chgrp/chmod on the new AI home: permissions stay at useradd's default
+  // (root.md §2 设计原则).  Main user collaborates via SSH, not group bits.
 
   auto info = get_user_info(username);
   if (!info) {

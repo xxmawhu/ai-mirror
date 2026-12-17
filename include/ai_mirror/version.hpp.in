@@ -8,6 +8,14 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-17 (权限边界：删除 fix_home_dir_permissions，
+//               create/update 不再对 AI home 或项目目录执行 chgrp/chmod；
+//               此前每次 update 都无条件 chgrp AI home 到主用户主组并打印
+//               "Changed group of ... (main user can read via group)"，
+//               违反「上层目录权限不修改」与 root.md §2 设计原则（home 权限
+//               保持 useradd 默认）；主用户协作走 SSH，useradd 默认 0755 已
+//               允许他人读取；同步删除 user_manager 的 <grp.h> 依赖)
+//
 // Last updated: 2026-12-17 (挂载校验修复：is_subpath 不再把「不存在且无法
 //               canonical 解析」的绑定挂载目标当成 "/" 比较，修复 am update
 //               误报 "Source (...) is a subdirectory of target (...)"；

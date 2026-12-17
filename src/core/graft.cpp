@@ -572,6 +572,12 @@ std::vector<MountEntry> Graft::list_mounts(const std::string &username) const {
 
 bool Graft::is_mounted(const fs::path &target) const {
   auto canon_target = security::safe_canonical(target);
+  // A path that cannot be resolved (typically: not created yet) cannot be a
+  // mount point.  Without this guard an empty canonical form would compare
+  // equal to another unresolvable target and report a phantom mount.
+  if (canon_target.empty()) {
+    return false;
+  }
   for (const auto &m : get_mount_cache()) {
     if (security::safe_canonical(m.target) == canon_target) {
       return true;
@@ -585,6 +591,9 @@ bool Graft::is_mounted(const fs::path &target) const {
 // comparing, otherwise paths containing spaces never match.
 bool Graft::is_mounted_live(const fs::path &target) const {
   auto canon_target = security::safe_canonical(target);
+  if (canon_target.empty()) {
+    return false;
+  }
   std::ifstream mounts("/proc/self/mountinfo");
   std::string line;
   while (std::getline(mounts, line)) {

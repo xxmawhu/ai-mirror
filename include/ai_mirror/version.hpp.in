@@ -12,7 +12,9 @@
 //               canonical 解析」的绑定挂载目标当成 "/" 比较，修复 am update
 //               误报 "Source (...) is a subdirectory of target (...)"；
 //               validate_mount_paths 仅比较双方都可解析的 canonical 结果，
-//               缺失源仍 fail-closed；create/update 权限前置校验失败改为
+//               缺失源仍 fail-closed；Graft::is_mounted/is_mounted_live 对
+//               不可解析目标直接返回未挂载（避免空 canonical 相等误判）；
+//               create/update 权限前置校验失败改为
 //               静默跳过（仅 debug 日志），上层目录权限一律不修改；
 //               新增 tests/unit/test_path_validator.cpp)
 //

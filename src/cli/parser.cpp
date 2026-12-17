@@ -179,6 +179,11 @@ int parse_and_run(int argc, char **argv) {
       ->required()
       ->expected(1, -1);
 
+  // update-all: refresh every ai-user owned by the invoking main user
+  auto *update_all_cmd = app.add_subcommand(
+      "update-all", "批量更新当前主用户的全部 ai-user\n"
+                    "  逐个检查组别、挂载与复制文件，按需修复");
+
   // init
   std::string init_shell = "bash";
   auto *init_cmd = app.add_subcommand(
@@ -252,6 +257,8 @@ int parse_and_run(int argc, char **argv) {
     return cmd_config(verbose);
   } else if (app.got_subcommand("status")) {
     return cmd_status(verbose);
+  } else if (update_all_cmd->parsed()) {
+    return cmd_update_all(verbose);
   } else if (update_cmd->parsed()) {
     int ret = 0;
     for (const auto &p : update_paths) {

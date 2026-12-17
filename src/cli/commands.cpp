@@ -5,6 +5,7 @@
 #include "ai_mirror/core/chown_guard.hpp"
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/core/copy_file.hpp"
+#include "ai_mirror/core/dir_access.hpp"
 #include "ai_mirror/core/graft.hpp"
 #include "ai_mirror/core/linger.hpp"
 #include "ai_mirror/core/logind_session.hpp"
@@ -170,107 +171,10 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   // Used by cmd_auto_fix_all which should only fix mounts, not reconfigure
   // the entire project. See issue P1-auto-fix-all-performance.
   if (!mount_only) {
-    {
-      fs::path mhome = utils::get_home_dir(main_user);
-      struct passwd *main_pw = getpwnam(main_user.c_str());
-      if (mhome.empty() || main_pw == nullptr ||
-          !core::runtime_uid_gid_resolvable(main_pw->pw_uid, main_pw->pw_gid)) {
-        utils::get_logger()->error(
-            "Cannot resolve main user '{}' home/uid/gid; skipping project "
-            "parent permission fix",
-            main_user);
-      } else {
-        const auto protected_roots = core::protected_main_home_roots(main_user);
-        fs::path p = fs::absolute(proj);
-        std::vector<fs::path> dirs_to_fix;
-        // 防止无限循环：最多遍历到根目录或最多32层
-        int max_depth = 32;
-        while (p.has_parent_path() && p != mhome && !p.empty() && p != "/" &&
-               --max_depth > 0) {
-          p = p.parent_path();
-          if (p == mhome || p == "/")
-            break;
-          dirs_to_fix.push_back(p);
-        }
-        for (auto &d : dirs_to_fix) {
-          // Only touch directories inside the main-user home boundary; never
-          // chgrp main-home ancestors or unrelated/system directories.
-          if (!core::is_within_boundary(d, mhome) ||
-              core::is_protected_home_root_or_ancestor(d, protected_roots)) {
-            utils::get_logger()->error(
-                "Refusing chgrp of {} outside main-user home boundary {}",
-                d.string(), mhome.string());
-            continue;
-          }
-          std::error_code ec;
-          auto perms = fs::status(d, ec).permissions();
-          if (ec)
-            continue;
-          if ((perms & fs::perms::group_exec) == fs::perms::none) {
-            auto chgrp = utils::exec_safe({"chgrp", main_user, d.string()});
-            if (chgrp.exit_code == 0) {
-              fs::permissions(d, perms | fs::perms::group_exec, ec);
-              if (!ec) {
-                utils::get_logger()->info(
-                    "Added g+x to {} (group traverse for {})", d.string(),
-                    main_user);
-                fixes++;
-              }
-            } else {
-              utils::get_logger()->warn("Failed to chgrp {} to {}: {}",
-                                        d.string(), main_user,
-                                        chgrp.stderr_output);
-            }
-          }
-        }
-      }
-      // Explicit writable mount sources are user-approved write targets:
-      // never strip g+w from them or their parent directories here.
-      std::vector<std::string> writable_sources;
-      for (const auto &wpath : ctx.config.mount.write_paths) {
-        auto resolved = core::PathResolver::resolve(wpath.string());
-        if (resolved) {
-          writable_sources.push_back(resolved->string());
-        }
-      }
-      auto protects_writable_mount = [&writable_sources](const fs::path &dir) {
-        const std::string d = dir.string();
-        for (const auto &src : writable_sources) {
-          if (src == d) {
-            return true;
-          }
-          if (src.size() > d.size() && src.compare(0, d.size(), d) == 0 &&
-              src[d.size()] == '/') {
-            return true;
-          }
-        }
-        return false;
-      };
-
-      std::error_code iter_ec;
-      for (const auto &entry : fs::directory_iterator(mhome, iter_ec)) {
-        if (!entry.is_directory())
-          continue;
-        if (protects_writable_mount(entry.path())) {
-          continue;
-        }
-        std::error_code ec;
-        auto ep = entry.status(ec).permissions();
-        if (!ec && (ep & fs::perms::group_write) != fs::perms::none) {
-          fs::permissions(entry.path(), ep & ~fs::perms::group_write, ec);
-          if (!ec) {
-            utils::get_logger()->info(
-                "Removed g+w from {} (privacy protection)",
-                entry.path().string());
-            fixes++;
-          } else {
-            utils::get_logger()->warn("Failed to remove g+w from {}: {}",
-                                      entry.path().string(), ec.message());
-          }
-        }
-      }
-    }
-
+    // Project parent/upper directories are never chgrp/chmod'ed here: their
+    // ownership and permissions belong to the main user and operations.
+    // cmd_create / cmd_update instead verify the precondition (main user can
+    // traverse into the project and create sub-directories) before running.
     {
       std::error_code ec;
       auto hp = fs::status(home_dir, ec);
@@ -325,130 +229,15 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
     core::UserManager::fix_home_dir_permissions(home_dir, main_user);
     fixes++; // Count as a fix even if permissions were already correct
 
-    auto grp_result = utils::exec_safe({"usermod", "-aG", main_user, username});
-    if (grp_result.exit_code == 0) {
-      fixes++;
-    } else {
-      utils::get_logger()->warn("Failed to add {} to {} group: {}", username,
-                                main_user, grp_result.stderr_output);
-    }
-
-    // Add main_user to ai_user's group for file access
-    auto grp_result2 =
-        utils::exec_safe({"usermod", "-aG", username, main_user});
-    if (grp_result2.exit_code == 0) {
-      fixes++;
-      if (ctx.verbose) {
-        std::cout << "newgrp=" << username << std::endl;
-      }
-    } else {
-      utils::get_logger()->warn("Failed to add {} to {} group: {}", main_user,
-                                username, grp_result2.stderr_output);
-    }
-
-    // Supplementary groups from [ai-user] config
-    // Security rules:
-    //   1. ai-mirror group is ALWAYS rejected (ai-user must never be in
-    //   ai-mirror)
-    //   2. If main_user is not a member of the requested group, reject (no
-    //   privilege escalation)
-    //   3. If the group does not exist on the system, warn and skip
-    for (const auto &group_name : ctx.config.ai_user.groups) {
-      // Rule 1: Never allow ai-mirror group
-      if (group_name == "ai-mirror") {
-        std::cerr << "SECURITY: refusing to add ai-user to 'ai-mirror' group"
-                  << std::endl;
-        continue;
-      }
-
-      // Check group exists
-      struct group *grp = getgrnam(group_name.c_str());
-      if (!grp) {
-        std::cerr << "WARNING: group '" << group_name
-                  << "' does not exist, skipping" << std::endl;
-        continue;
-      }
-
-      // Rule 2: main_user must be a member of the group
-      struct passwd *main_pw = getpwnam(main_user.c_str());
-      if (!main_pw) {
-        std::cerr << "WARNING: cannot resolve main user '" << main_user
-                  << "' for group check" << std::endl;
-        continue;
-      }
-
-      bool main_in_group = false;
-      // Check primary group
-      if (main_pw->pw_gid == grp->gr_gid) {
-        main_in_group = true;
-      }
-      // Check supplementary groups
-      if (!main_in_group) {
-        int ngroups = 0;
-        getgrouplist(main_user.c_str(), main_pw->pw_gid, nullptr, &ngroups);
-        if (ngroups > 0) {
-          std::vector<gid_t> groups(ngroups);
-          if (getgrouplist(main_user.c_str(), main_pw->pw_gid, groups.data(),
-                           &ngroups) >= 0) {
-            for (int i = 0; i < ngroups; ++i) {
-              if (groups[i] == grp->gr_gid) {
-                main_in_group = true;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (!main_in_group) {
-        std::cerr << "SECURITY: refusing to add ai-user to '" << group_name
-                  << "' group (main user '" << main_user << "' is not a member)"
-                  << std::endl;
-        continue;
-      }
-
-      // Check if ai-user is already in the group
-      bool ai_in_group = false;
-      struct passwd *ai_pw = getpwnam(username.c_str());
-      if (ai_pw) {
-        int ai_ngroups = 0;
-        getgrouplist(username.c_str(), ai_pw->pw_gid, nullptr, &ai_ngroups);
-        if (ai_ngroups > 0) {
-          std::vector<gid_t> ai_groups(ai_ngroups);
-          if (getgrouplist(username.c_str(), ai_pw->pw_gid, ai_groups.data(),
-                           &ai_ngroups) >= 0) {
-            for (int i = 0; i < ai_ngroups; ++i) {
-              if (ai_groups[i] == grp->gr_gid) {
-                ai_in_group = true;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (ai_in_group) {
-        utils::get_logger()->info("ai-user '{}' already in group '{}'",
-                                  username, group_name);
-        continue;
-      }
-
-      auto supp_result =
-          utils::exec_safe({"usermod", "-aG", group_name, username});
-      if (supp_result.exit_code == 0) {
-        fixes++;
-        utils::get_logger()->info(
-            "Added ai-user '{}' to supplementary group '{}'", username,
-            group_name);
-      } else {
-        std::cerr << "WARNING: failed to add ai-user to '" << group_name
-                  << "' group: " << supp_result.stderr_output << std::endl;
-      }
-    }
+    // Main user's own group memberships are owned by operations: am never
+    // adds or removes the main user from any group here.  Only the AI user's
+    // groups are reconciled against [ai-user] groups below; that pass also
+    // enforces the security rules (ai-mirror blocked, group must exist, main
+    // user must already be a member).
     // Reconcile AI user's supplementary groups against the configured
     // groups from .ai-mirror.toml [ai-user] groups.  This removes any
     // group that the AI user has but is NOT in the config (cleanup), and
-    // adds any group that IS in the config but missing (belt-and-suspenders).
+    // adds any group that IS in the config but missing.
     {
       int grp_changes = utils::reconcile_ai_user_groups(
           username, main_user, ctx.config.ai_user.groups);
@@ -1518,6 +1307,24 @@ int cmd_create(const std::string &project_path, bool verbose) {
   fs::path proj = *proj_opt;
 
   std::string main_user = utils::get_effective_username();
+
+  // Precondition: the main user must be able to traverse to the project path
+  // and create sub-directories there (or in the nearest existing ancestor when
+  // the project does not exist yet).  am never chgrp/chmod's upper/ancestor
+  // directories to manufacture that access; operations grants it via group
+  // membership or permissions.
+  {
+    std::string access_reason;
+    if (!core::main_user_can_create_under(proj, main_user, &access_reason)) {
+      std::cerr << "Cannot create project " << proj.string() << ": "
+                << access_reason << std::endl;
+      std::cerr << "  am does not modify parent/upper directory permissions."
+                << std::endl;
+      std::cerr << "  Ask operations to grant '" << main_user
+                << "' traverse/create access, then retry." << std::endl;
+      return 1;
+    }
+  }
 
   // [UX] Auto-create the project directory if it does not exist, so users
   // don't have to `mkdir` first. Must be owned by main_user afterward or the
@@ -3807,7 +3614,79 @@ int cmd_update(const std::string &path, [[maybe_unused]] bool verbose) {
                               ? utils::get_effective_username()
                               : state->main_user;
 
+  // Precondition: the main user must be able to traverse to the project and
+  // to create sub-directories in the directory that contains it.  am never
+  // chgrp/chmod's upper/ancestor directories to manufacture access; group
+  // membership and directory permissions belong to operations (root.md
+  // 权限模型 + §15).  The project tree itself is ai-user-owned after setup.
+  {
+    std::string access_reason;
+    const fs::path parent = proj.parent_path();
+    if (!core::main_user_can_traverse(proj, main_user, &access_reason)) {
+      std::cerr << "Cannot update project " << proj.string() << ": "
+                << access_reason << std::endl;
+      std::cerr << "  am does not modify parent/upper directory permissions."
+                << std::endl;
+      std::cerr << "  Ask operations to grant '" << main_user
+                << "' traverse access, then retry." << std::endl;
+      return 1;
+    }
+    if (!parent.empty() &&
+        !core::main_user_can_use_dir(parent, main_user, &access_reason)) {
+      std::cerr << "Cannot update project " << proj.string() << ": "
+                << access_reason << std::endl;
+      std::cerr << "  am does not modify parent/upper directory permissions."
+                << std::endl;
+      std::cerr << "  Ask operations to grant '" << main_user
+                << "' traverse/create access in " << parent.string()
+                << ", then retry." << std::endl;
+      return 1;
+    }
+  }
+
   return do_configure(ctx, *state, proj, main_user);
+}
+
+// ============================================================================
+// cmd_update_all: refresh every ai-user belonging to the invoking main user
+// ============================================================================
+
+int cmd_update_all(bool verbose) {
+  auto ctx = make_context(verbose);
+  const std::string main_user = utils::get_effective_username();
+  const std::string prefix = ctx.config.user.prefix;
+
+  int updated = 0;
+  int failed = 0;
+  int skipped = 0;
+
+  for (const auto &u : ctx.user_mgr->list_ai_users()) {
+    if (!is_ai_user_of(u, main_user, prefix)) {
+      continue;
+    }
+    if (u.project_path.empty()) {
+      utils::get_logger()->warn(
+          "update-all: ai-user '{}' has no recorded project path; skipped",
+          u.username);
+      ++skipped;
+      continue;
+    }
+    if (verbose) {
+      std::cout << "=== " << u.username << " -> " << u.project_path
+                << " ===" << std::endl;
+    }
+    if (cmd_update(u.project_path, verbose) == 0) {
+      ++updated;
+    } else {
+      ++failed;
+      utils::get_logger()->error("update-all: update failed for '{}' ({})",
+                                 u.username, u.project_path);
+    }
+  }
+
+  std::cout << "update-all: " << updated << " updated, " << failed
+            << " failed, " << skipped << " skipped" << std::endl;
+  return failed == 0 ? 0 : 1;
 }
 
 // ============================================================================

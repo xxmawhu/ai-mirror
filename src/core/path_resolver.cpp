@@ -108,10 +108,29 @@ fs::path PathResolver::to_ai_user_path(const fs::path &main_path,
   if (main_home.empty()) {
     main_home = utils::get_home_dir(main_user);
   }
+  // 主用户 home 可能以软链形式存在（如 /home/maxx ->
+  // /mnt/beegfs_data/usr/maxx）， 而配置里的路径由 PathResolver::resolve()
+  // 解析成真实路径。两者做纯词法 比较会失配，导致 ~/.config 等项被“cannot map
+  // source ... into AI home” 跳过（2026-12-17 cumpute-server-98-6
+  // 实测）。这里统一解析为真实路径， 只做路径归一，不改变任何文件。
+  {
+    std::error_code home_ec;
+    const fs::path canonical_home = fs::canonical(main_home, home_ec);
+    if (!home_ec && !canonical_home.empty()) {
+      main_home = canonical_home.string();
+    }
+  }
   std::string ai_home = ai_user_home.empty() ? utils::get_home_dir(ai_user)
                                              : ai_user_home.string();
   if (ai_home.empty()) {
     return {};
+  }
+  {
+    std::error_code ai_ec;
+    const fs::path canonical_ai_home = fs::canonical(ai_home, ai_ec);
+    if (!ai_ec && !canonical_ai_home.empty()) {
+      ai_home = canonical_ai_home.string();
+    }
   }
 
   const std::string main_str = path_key(main_path);

@@ -45,6 +45,7 @@ set(AI_MIRROR_SOURCES
     src/core/ssh_manager.cpp
     src/core/path_resolver.cpp
     src/core/copy_file.cpp
+    src/core/dir_access.cpp
     src/core/logind_session.cpp
     src/core/ai_user_hash.cpp
     src/core/ai_user_home.cpp

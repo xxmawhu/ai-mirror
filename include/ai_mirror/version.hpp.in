@@ -8,6 +8,15 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-17 (update 破坏性权限回退：删除 do_configure 祖先
+//               目录 chgrp/g+x 与主用户 home 一级目录 g+w 剥离、删除主用户
+//               组别增删（usermod -aG）；新增 core/dir_access 前置校验
+//               （create 可创建、update 可进入且所在目录可创建），不满足
+//               fail-closed；ensure_copy 增加 mtime 比对 + futimens（日期或
+//               内容变化即重复制）；to_ai_user_path 归一化 home 软链路径；
+//               新增 cmd_update_all（am update-all）；新增
+//               tests/unit/test_dir_access.cpp 并扩展 test_copy_file mtime 用例)
+//
 // Last updated: 2026-12-16 (修复 10020005 越界 chown 事故：新增
 //               core/chown_guard.hpp 统一守卫（protected 主用户 home 根/祖先、
 //               boundary 包含校验、运行期 uid/gid 解析、mountinfo 挂载点跳过）；

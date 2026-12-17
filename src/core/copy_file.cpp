@@ -164,9 +164,14 @@ CopyOutcome ensure_copy(const fs::path &source, const fs::path &target,
   const mode_t mode = (src_st.st_mode & 0111) != 0 ? 0555 : 0444;
 
   struct stat tgt_st{};
+  // 判等条件包含源文件 mtime：目标在复制时写入与源相同的 mtime，因此 mtime
+  // 变化即代表源文件被改动（用户 2026-12-17 要求「日期或 hash 变化都要重新
+  // 复制」）；内容逐字节比对仍然保留，作为 hash 等价的强校验。
   if (::lstat(target.c_str(), &tgt_st) == 0 && S_ISREG(tgt_st.st_mode) &&
       tgt_st.st_uid == owner_uid && tgt_st.st_gid == owner_gid &&
       (tgt_st.st_mode & 07777) == mode && tgt_st.st_size == src_st.st_size &&
+      tgt_st.st_mtim.tv_sec == src_st.st_mtim.tv_sec &&
+      tgt_st.st_mtim.tv_nsec == src_st.st_mtim.tv_nsec &&
       content_equal(source, target)) {
     return CopyOutcome::unchanged;
   }
@@ -208,6 +213,15 @@ CopyOutcome ensure_copy(const fs::path &source, const fs::path &target,
   if (ok && ::fchmod(fd, mode) != 0) {
     *error = errno_message("fchmod") + " (" + tmp.string() + ")";
     ok = false;
+  }
+  // 复制后把目标 mtime 写成源文件 mtime：后续 update 以 mtime 是否相同判定
+  // 源文件是否被改动（用户要求「日期或 hash 变化都要重新复制」）。
+  if (ok) {
+    const struct timespec times[2] = {src_st.st_atim, src_st.st_mtim};
+    if (::futimens(fd, times) != 0) {
+      *error = errno_message("futimens") + " (" + tmp.string() + ")";
+      ok = false;
+    }
   }
   ::close(fd);
   if (!ok) {

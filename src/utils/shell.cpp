@@ -1016,11 +1016,47 @@ int reconcile_ai_user_groups(
     }
   }
 
-  // Add configured groups (from .ai-mirror.toml [ai-user] groups)
+  // Add configured groups (from .ai-mirror.toml [ai-user] groups).
+  // Security rules preserved from the previous inline loop:
+  //   1. ai-mirror group is always rejected.
+  //   2. The group must exist on the system.
+  //   3. The main user must already be a member (no privilege escalation).
   for (const auto &g : configured_groups) {
     if (g == "ai-mirror") {
       logger->warn("Config contains 'ai-mirror' in ai-user.groups — "
                    "SECURITY BLOCKED, will not add");
+      continue;
+    }
+    struct group *grp = getgrnam(g.c_str());
+    if (grp == nullptr) {
+      logger->warn("Reconcile: group '{}' does not exist; skipped", g);
+      continue;
+    }
+    bool main_in_group = false;
+    if (main_pw != nullptr) {
+      if (main_pw->pw_gid == grp->gr_gid) {
+        main_in_group = true;
+      } else {
+        int ngroups = 0;
+        getgrouplist(main_user.c_str(), main_pw->pw_gid, nullptr, &ngroups);
+        if (ngroups > 0) {
+          std::vector<gid_t> groups(ngroups);
+          if (getgrouplist(main_user.c_str(), main_pw->pw_gid, groups.data(),
+                           &ngroups) >= 0) {
+            for (int i = 0; i < ngroups; ++i) {
+              if (groups[i] == grp->gr_gid) {
+                main_in_group = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!main_in_group) {
+      logger->warn("Reconcile: refusing group '{}' (main user '{}' is not a "
+                   "member)",
+                   g, main_user);
       continue;
     }
     target_groups.insert(g);

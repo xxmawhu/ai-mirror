@@ -36,6 +36,7 @@ build-release/
 build-test/
 build-test2/
 build-docker-test/
+build-sync-verify/
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt

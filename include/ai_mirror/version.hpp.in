@@ -8,6 +8,12 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-17 (挂载回归补充：现场真实路径对（target 已存在）
+//               断言 validate_mount_paths 返回安全)
+//
+// Last updated: 2026-12-17 (权限提示静默：项目写授权/chown 失败改 debug；
+//               孤儿清理脚本 dry-run 不再 sudo 提权)
+//
 // Last updated: 2026-12-17 (挂载/权限彻底收敛：am update 不再修改 AI home
 //               与任何上层目录——删除 home 的 setgid/g+w chmod、独立 home 的
 //               递归 chown、/tmp ACL 设置；grant_write_access 命中 AI home

@@ -123,7 +123,6 @@ static std::string resolve_command(const std::string &cmd) {
       {"umount", "/usr/bin/umount"},
       {"chmod", "/usr/bin/chmod"},
       {"chown", "/usr/bin/chown"},
-      {"chgrp", "/usr/bin/chgrp"},
       {"useradd", "/usr/sbin/useradd"},
       {"userdel", "/usr/sbin/userdel"},
       {"groupadd", "/usr/sbin/groupadd"},
@@ -296,13 +295,17 @@ ShellResult exec_safe(const std::string &file,
     return {-1, "", "empty command file"};
   }
 
+  // chgrp is intentionally NOT whitelisted: am never changes the group of the
+  // AI home / project directory or any upper directory (2026-12-17 user
+  // directive + root.md §2 设计原则).  Keeping it callable would let future
+  // code reintroduce the forbidden chgrp path.
   static const std::set<std::string> ALLOWED_COMMANDS = {
-      "mount",   "umount",  "chmod",      "chown",    "chgrp",
-      "useradd", "userdel", "groupadd",   "groupdel", "usermod",
-      "passwd",  "gpasswd", "ssh-keygen", "mkdir",    "cp",
-      "mv",      "getent",  "findmnt",    "which",    "ssh",
-      "pkill",   "ps",      "su",         "crontab",  "kill",
-      "getfacl", "setfacl", "systemctl",  "loginctl", "systemd-run"};
+      "mount",   "umount",     "chmod",    "chown",      "useradd",
+      "userdel", "groupadd",   "groupdel", "usermod",    "passwd",
+      "gpasswd", "ssh-keygen", "mkdir",    "cp",         "mv",
+      "getent",  "findmnt",    "which",    "ssh",        "pkill",
+      "ps",      "su",         "crontab",  "kill",       "getfacl",
+      "setfacl", "systemctl",  "loginctl", "systemd-run"};
   std::string cmd_name = fs::path(file).filename().string();
   if (ALLOWED_COMMANDS.find(cmd_name) == ALLOWED_COMMANDS.end()) {
     return {-1, "", "command not in allowed list: " + cmd_name};

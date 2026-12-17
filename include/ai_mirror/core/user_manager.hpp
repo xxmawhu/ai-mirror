@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ai_mirror/core/orphan_user.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -72,6 +74,12 @@ public:
   std::optional<std::string>
   derive_username(const fs::path &project_path) const;
   std::vector<UserInfo> list_ai_users() const;
+
+  /// 列出 passwd 中属于本主用户（或当前布局 `/home/ai_*`）但已失去 home
+  /// 或 `.am_status` 的 AI 用户。只读，不修改账号。
+  /// 用于 `am health`/`am list` 报告孤儿；清理由 scripts/prune-orphans.sh
+  /// 执行（默认 dry-run）。
+  std::vector<OrphanUserInfo> find_orphan_ai_users() const;
 
   static std::optional<UserInfo> read_state(const fs::path &project_dir);
 

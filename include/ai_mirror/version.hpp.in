@@ -8,6 +8,16 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-17 (挂载/权限彻底收敛：am update 不再修改 AI home
+//               与任何上层目录——删除 home 的 setgid/g+w chmod、独立 home 的
+//               递归 chown、/tmp ACL 设置；grant_write_access 命中 AI home
+//               直接跳过（legacy home==project 保留项目树授权）；权限前置
+//               校验失败仅 debug；新增孤儿 AI 用户检测（am health/am list）
+//               与 .am_status.mounts 回写；清理脚本 scripts/prune-orphans.sh
+//               默认 dry-run。挂载校验对缺失目标改用 weakly_canonical 回退，
+//               不再把不存在的 target 当成 "/" 误报 "Source ... is a
+//               subdirectory of target ...")
+//
 // Last updated: 2026-12-17 (权限边界：删除 fix_home_dir_permissions，
 //               create/update 不再对 AI home 或项目目录执行 chgrp/chmod；
 //               此前每次 update 都无条件 chgrp AI home 到主用户主组并打印

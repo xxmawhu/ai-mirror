@@ -863,12 +863,58 @@ bool Graft::grant_write_access(const fs::path &path,
     return false;
   }
 
+  // The AI user's home is an upper directory: never chmod/chown it here.
+  // Legacy projects use home == project, so the project write grant would
+  // otherwise turn the home group-writable and break sshd StrictModes.  The
+  // AI user already owns its home, so no grant is needed.
+  if (struct passwd *pw = getpwnam(username.c_str())) {
+    std::error_code home_ec;
+    const fs::path norm_path = fs::weakly_canonical(path, home_ec);
+    const fs::path norm_home =
+        home_ec ? fs::path() : fs::weakly_canonical(pw->pw_dir, home_ec);
+    if (!home_ec && !norm_path.empty() && norm_path == norm_home) {
+      utils::get_logger()->debug(
+          "grant_write_access: {} is the AI user's home; permissions left "
+          "untouched",
+          path.string());
+      return true;
+    }
+  }
+
   std::error_code ec;
   if (!fs::exists(path, ec)) {
     if (!safe_create_directories(path)) {
       utils::get_logger()->error("Failed to create directory (safe): {}",
                                  path.string());
       return false;
+    }
+  }
+
+  // Idempotent fast path: if ownership, group ownership, group rwx bits and
+  // the setgid bit (directories) already match, do not rewrite metadata.
+  // am update runs on every project; an unconditional chown/fchmod here churns
+  // BeeGFS metadata and re-triggers the "project dir chgrp on every update"
+  // report even when nothing changes.  Symlinks deliberately skip this path so
+  // the O_NOFOLLOW rejection below still applies.
+  {
+    struct stat pre_st;
+    if (::lstat(path.c_str(), &pre_st) == 0 &&
+        (S_ISDIR(pre_st.st_mode) || S_ISREG(pre_st.st_mode))) {
+      struct passwd *pw = getpwnam(username.c_str());
+      struct group *gr = getgrnam(username.c_str());
+      if (pw && gr) {
+        const mode_t group_bits = S_IRGRP | S_IWGRP | S_IXGRP;
+        const bool group_ok = (pre_st.st_mode & group_bits) == group_bits;
+        const bool sgid_ok =
+            !S_ISDIR(pre_st.st_mode) || (pre_st.st_mode & S_ISGID) != 0;
+        if (pre_st.st_uid == pw->pw_uid && pre_st.st_gid == gr->gr_gid &&
+            group_ok && sgid_ok) {
+          utils::get_logger()->debug(
+              "grant_write_access: already granted for {} (group {})",
+              path.string(), username);
+          return true;
+        }
+      }
     }
   }
 

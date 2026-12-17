@@ -175,17 +175,8 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
     // ownership and permissions belong to the main user and operations.
     // cmd_create / cmd_update instead verify the precondition (main user can
     // traverse into the project and create sub-directories) before running.
-    {
-      std::error_code ec;
-      auto hp = fs::status(home_dir, ec);
-      if (!ec && (hp.permissions() & (fs::perms::set_gid)) != fs::perms::none) {
-        utils::get_logger()->info(
-            "Clearing setgid on {} (will be re-applied by "
-            "grant_write_access if needed)",
-            home_dir);
-      }
-    }
-
+    // The AI home itself is also an upper directory: am never chmods it.  The
+    // legacy layout (home == project) keeps its useradd/AI-owner permissions.
     {
       fs::path passwd_home = utils::get_home_dir(main_user);
       std::string env_home = utils::get_effective_home();
@@ -249,25 +240,6 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
         utils::get_logger()->warn(
             "Group reconciliation failed for '{}' (main='{}')", username,
             main_user);
-      }
-    }
-
-    // ── /tmp/ ACL lockdown ───────────────────────────────────────────
-    // AI users must NOT have write permission on /tmp/ to prevent them
-    // from using it as a working directory and filling up the tmpfs/disk.
-    // This enforces the project's "禁止 /tmp/ 目录操作" hard rule.
-    // setfacl -m u:{ai_user}:r-x /tmp/  blocks write while allowing
-    // read and execute (traverse).
-    {
-      auto acl_result =
-          utils::exec_safe({"setfacl", "-m", "u:" + username + ":r-x", "/tmp"});
-      if (acl_result.exit_code == 0) {
-        utils::get_logger()->info(
-            "/tmp/ ACL set to r-x for '{}' (write blocked)", username);
-        fixes++;
-      } else {
-        utils::get_logger()->warn("/tmp/ ACL set failed for '{}': {}", username,
-                                  acl_result.stderr_output);
       }
     }
 
@@ -1115,27 +1087,26 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
         return local_fixes;
       };
 
-      int chown_fixes = recursive_chown(fs::path(home_dir), 0);
-      if (chown_fixes > 0) {
-        utils::get_logger()->info("Third pass: fixed {} entries in {}",
-                                  chown_fixes, home_dir);
-      }
-      fixes += chown_fixes;
-
-      // Current layout: the AI user home (/home/ai_<hash>) is separate from
-      // the project directory, so the home pass above does not cover the
-      // project.  Hand the project tree to the AI user; the main user keeps
-      // write access through the shared group and the setgid directories set
-      // by grant_write_access().
-      if (core::path_key(fs::path(home_dir)) != core::path_key(proj)) {
-        if (safe_chown_path(proj, username)) {
-          fixes++;
-          utils::get_logger()->info("Chowned project tree to {}: {}", username,
-                                    proj.string());
-        } else {
-          utils::get_logger()->warn("Failed to chown project tree to {}: {}",
-                                    username, proj.string());
+      // The AI home is an upper directory (owned by operations): never chown
+      // it here.  Legacy layout uses home == project, so that pass is the
+      // project-tree grant and stays.  Current layout only grants the project.
+      const bool legacy_home_is_project =
+          core::path_key(fs::path(home_dir)) == core::path_key(proj);
+      if (legacy_home_is_project) {
+        int chown_fixes = recursive_chown(fs::path(home_dir), 0);
+        if (chown_fixes > 0) {
+          utils::get_logger()->info("Third pass: fixed {} entries in {}",
+                                    chown_fixes, home_dir);
         }
+        fixes += chown_fixes;
+      } else if (safe_chown_path(proj, username)) {
+        fixes++;
+        utils::get_logger()->info("Chowned project tree to {}: {}", username,
+                                  proj.string());
+      } else {
+        // 用户指令（2026-12-17）：权限不满足时不打印提示，只写 debug。
+        utils::get_logger()->debug("Failed to chown project tree to {}: {}",
+                                   username, proj.string());
       }
     }
   } // end if (!mount_only) — skip third pass recursive chown
@@ -1145,51 +1116,23 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
                               mount_failures);
   }
 
-  if (!ctx.graft->grant_write_access(proj, username)) {
-    utils::get_logger()->warn("Failed to grant write access to: {}",
-                              proj.string());
+  // [P1-performance] mount_only (am auto-fix-all) repairs mounts only; the
+  // project directory's write grant is a create/update action and must not be
+  // re-applied by a mount-only pass.
+  if (!mount_only) {
+    if (!ctx.graft->grant_write_access(proj, username)) {
+      // 用户指令（2026-12-17）：权限不满足时不打印提示，只写 debug。
+      utils::get_logger()->debug("Failed to grant write access to: {}",
+                                 proj.string());
+    }
   }
 
   // [P1-performance] Skip SSH StrictModes in mount_only mode.
   if (!mount_only) {
-    // Fix SSH StrictModes compatibility: sshd requires the user's home
-    // directory and ~/.ssh to NOT be group-writable.  Legacy layout uses
-    // home_dir == proj, which grant_write_access() just set to 775 (g+rwx);
-    // the current layout has a separate home and (for release builds) no
-    // g+w of its own.  Either way we must:
-    //   1. Remove g+w from home_dir to satisfy sshd StrictModes
-    //   2. Ensure .ssh directory is 700
-    //   3. Ensure .ssh/authorized_keys is 600
-    // The main user can still access files via group membership + setgid on
-    // subdirectories created after newgrp.
-    {
-      std::error_code ec;
-      auto hp = fs::status(home_dir, ec);
-      if (!ec && (hp.permissions() & fs::perms::set_gid) != fs::perms::none) {
-        fs::permissions(home_dir, hp.permissions() & ~fs::perms::set_gid, ec);
-        if (!ec) {
-          utils::get_logger()->info("Cleared setgid on home_dir {}", home_dir);
-        }
-      }
-    }
-
-    {
-      // Remove g+w from home_dir for sshd StrictModes compatibility
-      std::error_code ec;
-      auto hp = fs::status(home_dir, ec);
-      if (!ec &&
-          (hp.permissions() & fs::perms::group_write) != fs::perms::none) {
-        fs::permissions(home_dir, hp.permissions() & ~fs::perms::group_write,
-                        ec);
-        if (!ec) {
-          utils::get_logger()->info(
-              "Removed g+w from home_dir {} (sshd StrictModes compatibility)",
-              home_dir);
-          fixes++;
-        }
-      }
-    }
-
+    // sshd StrictModes needs the AI home not to be group-writable and .ssh to
+    // be private.  The AI home itself is an upper directory: am never chmods
+    // it (no g+w removal, no setgid clearing); grant_write_access() skips the
+    // home for the same reason.  Only the .ssh subtree is maintained here.
     {
       // Ensure .ssh is 700 and authorized_keys is 600, owned by ai-user
       // (sshd StrictModes requires correct ownership)
@@ -2879,12 +2822,21 @@ int cmd_list(bool verbose) {
 
   std::cout << "ai-mirror managed users:" << std::endl;
   for (const auto &u : users) {
-    if (!is_ai_user_of(u, main_user, prefix))
+    const auto o = core::classify_ai_user_account(u.username, u.home_dir);
+    const bool healthy = !o.home_missing && !o.state_missing;
+    // Healthy users owned by another main user are not ours to print;
+    // orphans have no readable .am_status, so ownership cannot be established
+    // and they are always reported.
+    if (healthy && !is_ai_user_of(u, main_user, prefix))
       continue;
     auto mounts = ctx.graft->list_mounts(u.username);
     std::cout << "  " << u.username << " (uid=" << u.uid
-              << ", home=" << u.home_dir << ", mounts=" << mounts.size() << ")"
-              << std::endl;
+              << ", home=" << u.home_dir << ", mounts=" << mounts.size() << ")";
+    if (o.home_missing)
+      std::cout << " [FAIL: home missing]";
+    else if (o.state_missing)
+      std::cout << " [FAIL: .am_status missing]";
+    std::cout << std::endl;
   }
   return 0;
 }
@@ -2900,6 +2852,46 @@ int cmd_health([[maybe_unused]] bool verbose) {
   auto users = ctx.user_mgr->list_ai_users();
   std::string main_user = utils::get_effective_username();
   std::string prefix = ctx.config.user.prefix;
+
+  // Orphan detection: passwd entry exists but its home directory or
+  // .am_status is gone.  Judged solely from file-system facts; cleanup is a
+  // maintainer script (dry-run by default), never this read-only check.
+  for (const auto &o : ctx.user_mgr->find_orphan_ai_users()) {
+    daemon::HealthStatus orphan_status;
+    orphan_status.mount_point = o.home_dir.empty() ? o.username : o.home_dir;
+    orphan_status.healthy = false;
+    orphan_status.stale = false;
+    orphan_status.detail =
+        o.home_missing
+            ? "orphan: home missing (review scripts/prune-orphans.sh "
+              "--dry-run)"
+            : "orphan: .am_status missing (needs manual review)";
+    statuses.push_back(orphan_status);
+  }
+
+  // .am_status.mounts reconciliation: rewrite the persisted list from live
+  // mountinfo so consumers do not mistake a stale empty list for missing
+  // mounts.  update_state_mounts() skips the write when content is unchanged.
+  if (utils::is_root()) {
+    int reconciled = 0;
+    for (const auto &u : users) {
+      if (!is_ai_user_of(u, main_user, prefix))
+        continue;
+      std::error_code ec;
+      if (!fs::is_directory(u.home_dir, ec))
+        continue;
+      if (!fs::is_regular_file(core::ai_user_status_file(fs::path(u.home_dir)),
+                               ec))
+        continue;
+      if (core::UserManager::update_state_mounts(u.username, u.home_dir,
+                                                 prefix))
+        reconciled++;
+    }
+    if (reconciled > 0) {
+      std::cout << "[INFO] reconciled .am_status mounts for " << reconciled
+                << " ai-user(s)" << std::endl;
+    }
+  }
 
   // Build a map: ai-user home -> username (only for current main_user's
   // ai-users)

@@ -938,6 +938,31 @@ std::vector<UserInfo> UserManager::list_ai_users() const {
   return users;
 }
 
+std::vector<OrphanUserInfo> UserManager::find_orphan_ai_users() const {
+  std::vector<OrphanUserInfo> orphans;
+  const std::string prefix_str =
+      prefix_ + utils::get_effective_username() + "_";
+
+  setpwent();
+  while (auto *pw = getpwent()) {
+    std::string name(pw->pw_name);
+    // Same candidate namespace as list_ai_users(): legacy human-readable
+    // names of this main user, or the current /home/ai_* layout.
+    const bool legacy_match = name.length() > prefix_str.length() &&
+                              name.substr(0, prefix_str.length()) == prefix_str;
+    if (!legacy_match && !is_ai_user_home(fs::path(pw->pw_dir)))
+      continue;
+
+    auto info = classify_ai_user_account(name, pw->pw_dir);
+    if (info.home_missing || info.state_missing) {
+      orphans.push_back(std::move(info));
+    }
+  }
+  endpwent();
+
+  return orphans;
+}
+
 std::optional<UserInfo> UserManager::read_state(const fs::path &project_dir) {
   // Legacy layout: state file lives in the project directory (home == project).
   auto legacy = read_state_file(project_dir);

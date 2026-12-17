@@ -1321,12 +1321,11 @@ int cmd_create(const std::string &project_path, bool verbose) {
             ? core::main_user_can_traverse(proj, main_user, &access_reason)
             : core::main_user_can_create_under(proj, main_user, &access_reason);
     if (!ok) {
-      std::cerr << "Cannot create project " << proj.string() << ": "
-                << access_reason << std::endl;
-      std::cerr << "  am does not modify parent/upper directory permissions."
-                << std::endl;
-      std::cerr << "  Ask operations to grant '" << main_user
-                << "' traverse/create access, then retry." << std::endl;
+      // 用户指令（2026-12-17）：权限不满足时静默跳过，不打印提示信息；
+      // 上层目录权限一律不修改（归运维）。原因只写 debug 日志供排查。
+      utils::get_logger()->debug(
+          "create {} skipped: {} (upper directories are not modified)",
+          proj.string(), access_reason);
       return 1;
     }
   }
@@ -3628,23 +3627,18 @@ int cmd_update(const std::string &path, [[maybe_unused]] bool verbose) {
     std::string access_reason;
     const fs::path parent = proj.parent_path();
     if (!core::main_user_can_traverse(proj, main_user, &access_reason)) {
-      std::cerr << "Cannot update project " << proj.string() << ": "
-                << access_reason << std::endl;
-      std::cerr << "  am does not modify parent/upper directory permissions."
-                << std::endl;
-      std::cerr << "  Ask operations to grant '" << main_user
-                << "' traverse access, then retry." << std::endl;
+      // 用户指令（2026-12-17）：权限不满足时静默跳过，不打印提示信息；
+      // 上层目录权限一律不修改（归运维）。原因只写 debug 日志供排查。
+      utils::get_logger()->debug(
+          "update {} skipped: {} (upper directories are not modified)",
+          proj.string(), access_reason);
       return 1;
     }
     if (!parent.empty() &&
         !core::main_user_can_use_dir(parent, main_user, &access_reason)) {
-      std::cerr << "Cannot update project " << proj.string() << ": "
-                << access_reason << std::endl;
-      std::cerr << "  am does not modify parent/upper directory permissions."
-                << std::endl;
-      std::cerr << "  Ask operations to grant '" << main_user
-                << "' traverse/create access in " << parent.string()
-                << ", then retry." << std::endl;
+      utils::get_logger()->debug(
+          "update {} skipped: {} (upper directories are not modified)",
+          proj.string(), access_reason);
       return 1;
     }
   }

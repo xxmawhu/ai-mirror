@@ -10,7 +10,7 @@
 // 2. 前提 = 主用户能遍历到项目目录（每层 x）且在项目目录内创建子项（w+x）。
 // 3. 权限判定按 POSIX owner/group/other 位与主用户补充组计算；进程以 root
 //    运行，不能直接用 access()（root 的 DAC_OVERRIDE 恒为真）。
-// 4. 判定失败即 fail-closed：调用方打印原因并退出，不做任何 chgrp/chmod。
+// 4. 判定失败即 fail-closed：调用方静默跳过（原因仅写 debug 日志），不做任何 chgrp/chmod。
 //
 // EVIDENCE
 // 2026-12-17 cumpute-server-98-6 用户执行 `am update check-am`（项目位于

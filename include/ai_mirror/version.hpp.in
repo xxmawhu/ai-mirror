@@ -8,6 +8,14 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-17 (挂载校验修复：is_subpath 不再把「不存在且无法
+//               canonical 解析」的绑定挂载目标当成 "/" 比较，修复 am update
+//               误报 "Source (...) is a subdirectory of target (...)"；
+//               validate_mount_paths 仅比较双方都可解析的 canonical 结果，
+//               缺失源仍 fail-closed；create/update 权限前置校验失败改为
+//               静默跳过（仅 debug 日志），上层目录权限一律不修改；
+//               新增 tests/unit/test_path_validator.cpp)
+//
 // Last updated: 2026-12-17 (挂载来源映射：新增 to_ai_user_path_with_declared，
 //               测试补真实布局用例：/home/maxx/.config 软链目标在 home 外时
 //               仍映射到 AI home 的 .config；

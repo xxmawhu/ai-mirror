@@ -119,8 +119,40 @@ bool validate_mount_source(const fs::path &source) {
 }
 
 bool is_subpath(const fs::path &parent, const fs::path &child) {
-  auto norm_parent = safe_canonical(parent);
-  auto norm_child = safe_canonical(child);
+  // DECISION: resolve with canonical() first, then weakly_canonical().
+  // REASON: bind-mount targets usually do not exist yet (execute_mount creates
+  //         them afterwards), so canonical() fails and returns an empty path.
+  //         Treating that empty path as a value made every missing target look
+  //         like the filesystem root ("/"), i.e. every source looked like a
+  //         subdirectory of the target.  That is why `am update` aborted with
+  //         "Source (...) is a subdirectory of target (...)".  weakly_canonical
+  //         still resolves symlinks in the existing prefix, which keeps the
+  //         relation check sound for targets reached through symlinked homes.
+  // EVIDENCE: 2026-12-17 compute-server-98-7 `am update monitor-tick-data-2612`
+  //           failed with "Mount validation failed: Source
+  //           (/mnt/beegfs_data/usr/maxx/.config) is a subdirectory of target
+  //           (/home/ai_ad53t0jm57s7/.config)" while the target did not exist.
+  auto resolve = [](const fs::path &p) -> fs::path {
+    std::error_code ec;
+    auto resolved = fs::canonical(p, ec);
+    if (!ec) {
+      return resolved;
+    }
+    resolved = fs::weakly_canonical(p, ec);
+    if (!ec) {
+      return resolved;
+    }
+    return {};
+  };
+
+  auto norm_parent = resolve(parent);
+  auto norm_child = resolve(child);
+
+  // An unresolvable path is not "/": refuse to claim a parent/child relation
+  // instead of letting the empty string match any absolute path.
+  if (norm_parent.empty() || norm_child.empty()) {
+    return false;
+  }
 
   auto parent_str = norm_parent.string();
   auto child_str = norm_child.string();
@@ -145,7 +177,11 @@ PathCheckResult validate_mount_paths(const fs::path &source,
   auto norm_source = safe_canonical(source);
   auto norm_target = safe_canonical(target);
 
-  if (norm_source == norm_target) {
+  // Compare only resolved paths: two failing canonicalizations are not "the
+  // same path", they are simply unresolved (a mount target normally does not
+  // exist yet).  The existence check for the source below still fails closed.
+  if (!norm_source.empty() && !norm_target.empty() &&
+      norm_source == norm_target) {
     return {false,
             "Source and target are the same path: " + norm_source.string()};
   }

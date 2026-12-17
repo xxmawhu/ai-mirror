@@ -39,7 +39,10 @@ PathCheckResult validate_mount_paths(const fs::path &source,
 PathCheckResult validate_no_circular_mount(const fs::path &source,
                                            const fs::path &target);
 
-// Check if child path is under parent path (after canonical resolution).
+// Check if child path is under parent path.  Both sides are resolved with
+// canonical() and, when a side does not exist yet (typical bind-mount target),
+// with weakly_canonical(); unresolvable sides yield false instead of being
+// treated as "/".
 bool is_subpath(const fs::path &parent, const fs::path &child);
 
 // Resolve path to canonical form using fs::canonical().

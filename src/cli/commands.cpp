@@ -160,9 +160,17 @@ static bool chmod_copied_path_recursive(const fs::path &p) {
   return true;
 }
 
+// 配置作用域（用户 2026-12-18 指令：「update 的逻辑是只修改这个目录本身，
+// 不得对上层目录进行任何处理」）：
+//   Create   — am create 全量初始化：AI home（SSH 密钥/known_hosts/copy_files/
+//              .am_status）与系统级策略都在此完成；
+//   Update   — am update 只做挂载修复 + 项目目录属主/授权，不写 AI home；
+//   MountOnly— am auto-fix-all，只修挂载。
+enum class ConfigureScope { Create, Update, MountOnly };
+
 static int do_configure(CommandContext &ctx, const core::UserInfo &state,
                         const fs::path &proj, const std::string &main_user,
-                        bool mount_only = false) {
+                        ConfigureScope scope = ConfigureScope::Create) {
   std::string username = state.username;
   std::string home_dir = state.home_dir;
   int fixes = 0;
@@ -170,14 +178,18 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   // [P1-performance] mount_only=true skips SSH/groups/permissions setup.
   // Used by cmd_auto_fix_all which should only fix mounts, not reconfigure
   // the entire project. See issue P1-auto-fix-all-performance.
-  if (!mount_only) {
+  // [scope] update（configure 作用域 Update）同样跳过 AI home 写入，见
+  // ConfigureScope 定义。
+  if (scope != ConfigureScope::MountOnly) {
     // Project parent/upper directories are never chgrp/chmod'ed here: their
     // ownership and permissions belong to the main user and operations.
     // cmd_create / cmd_update instead verify the precondition (main user can
     // traverse into the project and create sub-directories) before running.
     // The AI home itself is also an upper directory: am never chmods it.  The
     // legacy layout (home == project) keeps its useradd/AI-owner permissions.
-    {
+    // 用户 2026-12-18 指令：update 只修改项目目录本身。主用户 home 内的
+    // ~/.ssh 兼容软链属于上层/其他目录写入，只在 am create 执行。
+    if (scope == ConfigureScope::Create) {
       fs::path passwd_home = utils::get_home_dir(main_user);
       std::string env_home = utils::get_effective_home();
       if (!passwd_home.empty() && !env_home.empty() &&
@@ -358,86 +370,91 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
         }
       }
     }
-    ctx.ssh_mgr->set_key_path(ctx.config.ssh.key_path);
-    ctx.ssh_mgr->set_key_type(ctx.config.ssh.key_type);
+    // 用户 2026-12-18 指令：update 只修改项目目录本身。SSH 密钥、
+    // known_hosts、authorized_keys 的维护都是 AI home 写入，只在 am create
+    // 执行；update 不再读写 AI home（缺 key 时由 am create 重建）。
+    if (scope == ConfigureScope::Create) {
+      ctx.ssh_mgr->set_key_path(ctx.config.ssh.key_path);
+      ctx.ssh_mgr->set_key_type(ctx.config.ssh.key_type);
 
-    // Check if authorized_keys exists AND contains current user's public key
-    fs::path auth_keys = fs::path(home_dir) / ".ssh" / "authorized_keys";
-    fs::path key_pub = fs::path(ctx.config.ssh.key_path.string() + ".pub");
-    bool need_ssh_fix = false;
+      // Check if authorized_keys exists AND contains current user's public key
+      fs::path auth_keys = fs::path(home_dir) / ".ssh" / "authorized_keys";
+      fs::path key_pub = fs::path(ctx.config.ssh.key_path.string() + ".pub");
+      bool need_ssh_fix = false;
 
-    // Use error_code version to avoid exception on permission denied
-    std::error_code ec;
-    if (!fs::exists(auth_keys, ec)) {
-      // Permission error means we can't check - assume need fix (root can
-      // access)
-      if (ec.value() == EACCES || ec.value() == EPERM) {
-        utils::get_logger()->debug(
-            "Cannot check {} (permission denied), assuming need fix",
-            auth_keys.string());
-      }
-      need_ssh_fix = true;
-      utils::get_logger()->info("authorized_keys missing for {}", username);
-    } else {
-      // Check if authorized_keys contains the key_path's public key
-      bool key_found = false;
-      if (fs::exists(key_pub, ec) && !ec) {
-        try {
-          std::ifstream pub_file(key_pub);
-          std::string pub_key_line;
-          if (std::getline(pub_file, pub_key_line) && !pub_key_line.empty()) {
-            // Extract the base64 key body (second field) for exact matching
-            auto first_space = pub_key_line.find(' ');
-            auto second_space = (first_space != std::string::npos)
-                                    ? pub_key_line.find(' ', first_space + 1)
-                                    : std::string::npos;
-            std::string key_body =
-                (first_space != std::string::npos &&
-                 second_space != std::string::npos)
-                    ? pub_key_line.substr(first_space + 1,
-                                          second_space - first_space - 1)
-                    : std::string();
-            if (!key_body.empty()) {
-              std::ifstream auth_file(auth_keys);
-              std::string auth_line;
-              while (std::getline(auth_file, auth_line)) {
-                if (auth_line.find(key_body) != std::string::npos) {
-                  key_found = true;
-                  break;
+      // Use error_code version to avoid exception on permission denied
+      std::error_code ec;
+      if (!fs::exists(auth_keys, ec)) {
+        // Permission error means we can't check - assume need fix (root can
+        // access)
+        if (ec.value() == EACCES || ec.value() == EPERM) {
+          utils::get_logger()->debug(
+              "Cannot check {} (permission denied), assuming need fix",
+              auth_keys.string());
+        }
+        need_ssh_fix = true;
+        utils::get_logger()->info("authorized_keys missing for {}", username);
+      } else {
+        // Check if authorized_keys contains the key_path's public key
+        bool key_found = false;
+        if (fs::exists(key_pub, ec) && !ec) {
+          try {
+            std::ifstream pub_file(key_pub);
+            std::string pub_key_line;
+            if (std::getline(pub_file, pub_key_line) && !pub_key_line.empty()) {
+              // Extract the base64 key body (second field) for exact matching
+              auto first_space = pub_key_line.find(' ');
+              auto second_space = (first_space != std::string::npos)
+                                      ? pub_key_line.find(' ', first_space + 1)
+                                      : std::string::npos;
+              std::string key_body =
+                  (first_space != std::string::npos &&
+                   second_space != std::string::npos)
+                      ? pub_key_line.substr(first_space + 1,
+                                            second_space - first_space - 1)
+                      : std::string();
+              if (!key_body.empty()) {
+                std::ifstream auth_file(auth_keys);
+                std::string auth_line;
+                while (std::getline(auth_file, auth_line)) {
+                  if (auth_line.find(key_body) != std::string::npos) {
+                    key_found = true;
+                    break;
+                  }
                 }
               }
             }
+          } catch (const std::exception &e) {
+            utils::get_logger()->warn("Cannot read SSH keys: {}", e.what());
           }
-        } catch (const std::exception &e) {
-          utils::get_logger()->warn("Cannot read SSH keys: {}", e.what());
+        }
+        if (!key_found) {
+          need_ssh_fix = true;
+          utils::get_logger()->info(
+              "authorized_keys exists but missing {}'s key, re-authorizing",
+              main_user);
         }
       }
-      if (!key_found) {
-        need_ssh_fix = true;
-        utils::get_logger()->info(
-            "authorized_keys exists but missing {}'s key, re-authorizing",
-            main_user);
+
+      if (need_ssh_fix) {
+        utils::get_logger()->info("Fixing SSH: setup_passwordless for {}",
+                                  username);
+        if (ctx.ssh_mgr->setup_passwordless(main_user, username)) {
+          fixes++;
+        } else {
+          utils::get_logger()->warn("Failed to fix SSH for {}", username);
+        }
       }
-    }
 
-    if (need_ssh_fix) {
-      utils::get_logger()->info("Fixing SSH: setup_passwordless for {}",
-                                username);
-      if (ctx.ssh_mgr->setup_passwordless(main_user, username)) {
-        fixes++;
-      } else {
-        utils::get_logger()->warn("Failed to fix SSH for {}", username);
+      if (!ctx.config.ssh.ai_default_key.empty()) {
+        ctx.ssh_mgr->setup_default_key_from_file(username,
+                                                 ctx.config.ssh.ai_default_key);
       }
-    }
 
-    if (!ctx.config.ssh.ai_default_key.empty()) {
-      ctx.ssh_mgr->setup_default_key_from_file(username,
-                                               ctx.config.ssh.ai_default_key);
-    }
-
-    // Sync known_hosts from main_user so AI user can SSH to known hosts
-    ctx.ssh_mgr->sync_known_hosts(main_user, username);
-  } // end if (!mount_only)
+      // Sync known_hosts from main_user so AI user can SSH to known hosts
+      ctx.ssh_mgr->sync_known_hosts(main_user, username);
+    } // end if (scope == ConfigureScope::Create)
+  } // end if (scope != ConfigureScope::MountOnly)
 
   ctx.graft->invalidate_cache();
   auto existing = ctx.graft->list_mounts(username);
@@ -569,16 +586,22 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
           continue;
         }
         std::string err;
-        const auto outcome = core::ensure_copy(source, target, main_pw->pw_uid,
-                                               main_pw->pw_gid, &err);
-        if (outcome == core::CopyOutcome::copied) {
-          fixes++;
-          utils::get_logger()->info("Copied {} -> {} (owner {}, read-only)",
-                                    source.string(), target.string(),
-                                    main_user);
-        } else if (outcome == core::CopyOutcome::failed) {
-          utils::get_logger()->warn("copy_files: {} -> {} failed: {}",
-                                    source.string(), target.string(), err);
+        // 用户 2026-12-18 指令：update 只修改项目目录本身。copy_files 是
+        // AI home 写入，只在 am create 执行；上面的 copy_target_keys 仍在所有
+        // 作用域登记，避免 legacy 布局（home == project）下第三遍 chown 把
+        // 主用户属主的副本改成 AI 用户。
+        if (scope == ConfigureScope::Create) {
+          const auto outcome = core::ensure_copy(
+              source, target, main_pw->pw_uid, main_pw->pw_gid, &err);
+          if (outcome == core::CopyOutcome::copied) {
+            fixes++;
+            utils::get_logger()->info("Copied {} -> {} (owner {}, read-only)",
+                                      source.string(), target.string(),
+                                      main_user);
+          } else if (outcome == core::CopyOutcome::failed) {
+            utils::get_logger()->warn("copy_files: {} -> {} failed: {}",
+                                      source.string(), target.string(), err);
+          }
         }
       }
     }
@@ -936,7 +959,7 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   // the source inode shared through the mount)
   // [P1-performance] Skip in mount_only mode — ownership is not a mount
   // concern.
-  if (!mount_only) {
+  if (scope != ConfigureScope::MountOnly) {
     if (core::is_protected_home_root_or_ancestor(
             home_dir, core::protected_main_home_roots(main_user))) {
       utils::get_logger()->error(
@@ -1119,7 +1142,7 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
   // [P1-performance] mount_only (am auto-fix-all) repairs mounts only; the
   // project directory's write grant is a create/update action and must not be
   // re-applied by a mount-only pass.
-  if (!mount_only) {
+  if (scope != ConfigureScope::MountOnly) {
     if (!ctx.graft->grant_write_access(proj, username)) {
       // 用户指令（2026-12-17）：权限不满足时不打印提示，只写 debug。
       utils::get_logger()->debug("Failed to grant write access to: {}",
@@ -1127,8 +1150,9 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
     }
   }
 
-  // [P1-performance] Skip SSH StrictModes in mount_only mode.
-  if (!mount_only) {
+  // [scope] `.ssh` 700 / `authorized_keys` 600 属于 AI home 写入，按用户
+  // 2026-12-18 指令只在 am create 执行，update 不再处理 AI home。
+  if (scope == ConfigureScope::Create) {
     // sshd StrictModes needs the AI home not to be group-writable and .ssh to
     // be private.  The AI home itself is an upper directory: am never chmods
     // it (no g+w removal, no setgid clearing); grant_write_access() skips the
@@ -1216,13 +1240,20 @@ static int do_configure(CommandContext &ctx, const core::UserInfo &state,
         }
       }
     }
-  } // end if (!mount_only) — skip SSH StrictModes
+  } // end if (scope == ConfigureScope::Create) — SSH StrictModes
 
-  // Persist mount info to .am_status so later health checks can read it
-  if (!core::UserManager::update_state_mounts(username, home_dir,
-                                              ctx.config.user.prefix)) {
-    utils::get_logger()->warn(
-        "Failed to update mount state in .am_status for {}", username);
+  // Persist mount info to .am_status so later health checks can read it.
+  // [scope] `.am_status` 位于 AI home：update 不写，改由 am health（root）
+  // 按 mountinfo 回写（commands.cpp cmd_health）。
+  if (scope == ConfigureScope::Create) {
+    if (!core::UserManager::update_state_mounts(username, home_dir,
+                                                ctx.config.user.prefix)) {
+      utils::get_logger()->warn(
+          "Failed to update mount state in .am_status for {}", username);
+    }
+  } else {
+    utils::get_logger()->debug(
+        "Skipped .am_status mount write outside create scope for {}", username);
   }
 
   utils::get_logger()->info("Configure complete: {} fix(es) applied for {}",
@@ -3634,7 +3665,7 @@ int cmd_update(const std::string &path, [[maybe_unused]] bool verbose) {
     }
   }
 
-  return do_configure(ctx, *state, proj, main_user);
+  return do_configure(ctx, *state, proj, main_user, ConfigureScope::Update);
 }
 
 // ============================================================================
@@ -3799,7 +3830,8 @@ int cmd_auto_fix_all(bool verbose) {
     std::string main_user = state->main_user.empty()
                                 ? utils::get_effective_username()
                                 : state->main_user;
-    if (do_configure(ctx, *state, proj, main_user, true) != 0) {
+    if (do_configure(ctx, *state, proj, main_user, ConfigureScope::MountOnly) !=
+        0) {
       std::cerr << "Failed to fix mounts for: " << proj.string() << std::endl;
       failures++;
     } else {

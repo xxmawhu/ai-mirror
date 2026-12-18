@@ -68,7 +68,7 @@ sudo ./install.sh --clean
 > `git pull` 只在拉取的节点触发 post-merge，其余节点由运维逐节点部署。安装日志按节点
 > 分文件（`./log/install.<hostname>.log`），结果行 `deploy_result host=... status=PASS`
 > 记录 `head` / `build` / `sha256` / `smoke=PASS`；安装产物 checksum、软链目标或
-> `--version` 与构建产物不一致时安装失败退出。
+> 已安装产物 sha256 与构建产物不一致时安装失败退出。
 
 **`install.sh` 执行流程**：
 
@@ -343,18 +343,19 @@ am config
 
 ---
 
-### `update` — 修复 SSH 和挂载
+### `update` — 修复挂载与项目目录权限
 
 ```bash
 am update <project_path>
 ```
 
-重新应用 SSH 密钥和 bind mount 配置，用于修复异常状态（如密钥丢失、挂载失效等）。
-按配置自动更新 ai-user 的组别、挂载状态与复制文件；复制文件在日期或内容变化时重新复制。
+重新应用 bind mount 配置与项目目录属主/授权（setgid + 组 rwx），用于修复挂载失效、
+项目目录属主漂移等异常。
 
-执行前校验前提：主用户必须能进入项目目录，并在项目所在目录创建子目录。am 严格不修改
-项目上层目录的属主或权限；不满足时静默跳过（原因仅记入 debug 日志），由运维授予组别
-或目录权限后重试。
+只写项目目录本身：不修改 AI home（SSH 密钥、known_hosts、`.ssh` 与 `authorized_keys`
+权限、`copy_files`、`.am_status`），也不修改项目上层目录的属主或权限——这些由
+`am create` 负责。执行前校验前提：主用户必须能进入项目目录，并在项目所在目录创建
+子目录；不满足时静默跳过（原因仅记入 debug 日志），由运维授予组别或目录权限后重试。
 
 ---
 

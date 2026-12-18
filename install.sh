@@ -320,7 +320,7 @@ phase_build() {
 	# 构建戳必须对应当前 HEAD：仅改非源码文件（如 install.sh/文档）时
 	# 源码 mtime 不触发 reconfigure，version.hpp 会残留旧 commit 戳。
 	local existing_stamp
-	existing_stamp=$(binary_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null || true)
+	existing_stamp=$(artifact_build_stamp 2>/dev/null || true)
 	if [[ -n "$existing_stamp" && "$head_short" != "unknown" && "$existing_stamp" != "$head_short" ]]; then
 		_log_file "build stamp drift: build=${existing_stamp} head=${head_short}"
 		need_configure=true
@@ -381,8 +381,10 @@ phase_build() {
 	fi
 
 	local build_stamp build_sha256
-	build_stamp=$(binary_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null || true)
+	build_stamp=$(binary_build_stamp 2>/dev/null || true)
 	build_sha256=$(sha256sum "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null | cut -d' ' -f1 || true)
+	# 构建产物自带戳：deploy-only / summary 用它判定产物对应当前 HEAD
+	printf '%s\n' "${build_stamp:-unknown}" >"${BUILD_DIR}/bin/${BIN_NAME}.build" 2>/dev/null || true
 	_log_file "build_result host=${HOST_NAME} head=${head_short} build=${build_stamp:-unknown} sha256=${build_sha256:-unknown}"
 
 	ok "构建"
@@ -667,7 +669,7 @@ phase_install() {
 	cd "${SCRIPT_DIR}"
 
 	local installed_stamp installed_sha256
-	installed_stamp=$(binary_build_stamp "${PREFIX}/bin/${BIN_NAME}" 2>/dev/null || true)
+	installed_stamp=$(artifact_build_stamp 2>/dev/null || true)
 	installed_sha256=$(sha256sum "${PREFIX}/bin/${BIN_NAME}" 2>/dev/null | cut -d' ' -f1 || true)
 
 	# 2026-12-14 用户指令：删除所有 watch 相关代码与后台进程。
@@ -1060,11 +1062,10 @@ phase_summary() {
 	local VERSION
 	VERSION=$(get_version)
 
-	local head_short build_stamp build_sha256 expected_version_line
+	local head_short build_stamp build_sha256
 	head_short=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)
-	build_stamp=$(binary_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null || true)
+	build_stamp=$(artifact_build_stamp 2>/dev/null || true)
 	build_sha256=$(sha256sum "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null | cut -d' ' -f1 || true)
-	expected_version_line=$("${BUILD_DIR}/bin/${BIN_NAME}" --version 2>&1 | head -1) || expected_version_line=""
 	_log_file "verify_start host=${HOST_NAME} version=${VERSION} head=${head_short} build=${build_stamp:-unknown} expected_sha256=${build_sha256:-unknown}"
 
 	# 构建产物必须存在且对应当前 HEAD；禁止把旧构建当作本次部署成功。
@@ -1108,26 +1109,28 @@ phase_summary() {
 		return 1
 	fi
 
-	# [P004-3] 部署后 smoke test：版本行必须与构建产物完全一致（含 build stamp），
-	# 仅比较语义版本 0.1.0 会让旧 commit 的二进制误判 PASS。
+	# [P004-3] 部署后 smoke test：已安装产物必须与刚构建的产物字节一致。
+	# 2026-12-18 用户指令删除 `am --version` 后，冒烟判据由「版本行比对」改为
+	# sha256 比对——两者等价：安装后字节一致 + build_stamp==HEAD 保证产物对应当前
+	# commit。
 	if [[ ! -x "${PREFIX}/bin/${BIN_NAME}" ]]; then
 		ERROR_MSG="Installed binary not executable: ${PREFIX}/bin/${BIN_NAME}"
 		fail "验证失败 (${PREFIX}/bin/${BIN_NAME} 不可执行)"
 		_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=binary_missing version=${VERSION} head=${head_short} build=${build_stamp}"
 		return 1
 	fi
-	local _smoke_out
-	_smoke_out=$("${PREFIX}/bin/${BIN_NAME}" --version 2>&1 | head -1) || true
-	if [[ -z "$_smoke_out" || "$_smoke_out" != "$expected_version_line" ]]; then
-		ERROR_MSG="Smoke test failed: expected '${expected_version_line}', got '${_smoke_out:-empty}'"
-		fail "smoke test 失败 (期望 '${expected_version_line}', 实际 '${_smoke_out:-无输出}')"
-		_log_file "smoke test FAIL: host=${HOST_NAME} expected=${expected_version_line} got=${_smoke_out:-empty}"
+	local _installed_sha256
+	_installed_sha256=$(sha256sum "${PREFIX}/bin/${BIN_NAME}" 2>/dev/null | cut -d' ' -f1 || true)
+	if [[ -z "$_installed_sha256" || "$_installed_sha256" != "$build_sha256" ]]; then
+		ERROR_MSG="Smoke test failed: installed sha256 '${_installed_sha256:-empty}' != build sha256 '${build_sha256}'"
+		fail "smoke test 失败 (已安装 sha256 '${_installed_sha256:-empty}' 与构建产物 '${build_sha256}' 不一致)"
+		_log_file "smoke test FAIL: host=${HOST_NAME} installed_sha256=${_installed_sha256:-empty} build_sha256=${build_sha256}"
 		_log_file "deploy_result host=${HOST_NAME} status=FAIL reason=smoke_mismatch version=${VERSION} head=${head_short} build=${build_stamp}"
 		return 1
 	fi
 
-	ok "smoke test: ${BIN_NAME} 版本匹配 (${_smoke_out})"
-	_log_file "smoke test PASS: host=${HOST_NAME} version_line=${_smoke_out} build=${build_stamp} sha256=${build_sha256}"
+	ok "smoke test: ${BIN_NAME} sha256 与构建产物一致"
+	_log_file "smoke test PASS: host=${HOST_NAME} sha256=${_installed_sha256} build=${build_stamp}"
 
 	if systemd_available; then
 		local _boot_enabled _boot_type _boot_before
@@ -1149,10 +1152,22 @@ phase_summary() {
 }
 
 # ---- Binary build stamp ----
-# 从二进制 --version 抓 build stamp（configure 时写入的 git short hash）
+# 从构建树生成的 include/ai_mirror/version.hpp 抓 build stamp（configure 时写入的
+# git short hash）。用户 2026-12-18 指令删除 `am --version` 后，不再从二进制读取；
+# 头文件即编译输入，且「已安装产物 == 构建产物」由 sha256 独立校验。
 binary_build_stamp() {
-	local bin="$1"
-	"$bin" --version 2>/dev/null | sed -n 's/.*build: \([0-9A-Za-z._-]*\).*/\1/p' | head -1
+	local header="${SCRIPT_DIR}/include/ai_mirror/version.hpp"
+	sed -n 's/^#define AI_MIRROR_BUILD "\([^"]*\)".*/\1/p' "$header" 2>/dev/null | head -1
+}
+
+# 构建产物自带戳：phase_build 每次成功构建后写入 <bin>.build，随构建目录走。
+# 缺失时回退头文件（仅兼容升级前遗留的构建目录）。
+artifact_build_stamp() {
+	local f="${BUILD_DIR}/bin/${BIN_NAME}.build"
+	local s
+	s=$(head -1 "$f" 2>/dev/null || true)
+	[[ -n "$s" ]] || s=$(binary_build_stamp 2>/dev/null || true)
+	printf '%s' "$s"
 }
 
 # 仅部署：复用共享 worktree 的 build-release 产物，不重新编译。
@@ -1172,7 +1187,7 @@ phase_deploy_only() {
 	# 防部署陈旧产物：构建 stamp 必须等于当前 HEAD
 	local head_short build_short
 	head_short=$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || echo unknown)
-	build_short=$(binary_build_stamp "${BUILD_DIR}/bin/${BIN_NAME}")
+	build_short=$(artifact_build_stamp)
 	if [[ -n "$build_short" && "$build_short" != "$head_short" ]]; then
 		ERROR_MSG="Build artifacts stale: build=${build_short}, HEAD=${head_short}"
 		fail "构建产物落后于 HEAD (build=${build_short}, head=${head_short})，请先执行 bash install.sh --build"

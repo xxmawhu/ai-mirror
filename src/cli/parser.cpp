@@ -1,7 +1,6 @@
 #include "ai_mirror/cli/commands.hpp"
 #include "ai_mirror/core/config.hpp"
 #include "ai_mirror/utils/shell.hpp"
-#include "ai_mirror/version.hpp"
 #include <CLI/CLI.hpp>
 #include <iostream>
 #include <pwd.h>
@@ -18,11 +17,9 @@ int parse_and_run(int argc, char **argv) {
   bool verbose = false;
   app.add_flag("-v,--verbose", verbose, "显示详细输出");
 
-  // Add --version flag
-  app.set_version_flag("-V,--version", AI_MIRROR_VERSION_FULL
-                       "\n"
-                       "ai-mirror — AI 时代的 Linux 用户隔离方案\n"
-                       "仓库: gitlab@13.231.144.205:maxx/ai-mirror.git");
+  // --version 已按用户 2026-12-18 指令删除（「请你删除 am --version」）。
+  // 构建号改由 install.sh 读取构建树 include/ai_mirror/version.hpp 的
+  // AI_MIRROR_BUILD 校验；部署一致性由 sha256 保证。
 
   // create
   std::string create_path;
@@ -170,10 +167,13 @@ int parse_and_run(int argc, char **argv) {
   // update: supports glob — shell expands * into multiple paths
   std::vector<std::string> update_paths;
   auto *update_cmd = app.add_subcommand(
-      "update", "修复 SSH 和挂载\n"
-                "  重新应用 SSH 密钥和 bind mount 配置，\n"
-                "  用于修复异常状态（如密钥丢失、挂载失效等）\n"
-                "  支持通配符：am update /projects/*（shell 自动展开 *）");
+      "update",
+      "修复挂载与项目目录权限\n"
+      "  重新应用 bind mount 配置与项目目录属主/授权（setgid + 组 rwx）。\n"
+      "  只写项目目录本身：不修改 AI home（SSH 密钥、known_hosts、\n"
+      "  "
+      ".ssh/authorized_keys、copy_files、.am_status），也不修改上层/父目录。\n"
+      "  支持通配符：am update /projects/*（shell 自动展开 *）");
   update_cmd
       ->add_option("project_paths...", update_paths, "项目目录路径（支持多个）")
       ->required()
@@ -181,8 +181,9 @@ int parse_and_run(int argc, char **argv) {
 
   // update-all: refresh every ai-user owned by the invoking main user
   auto *update_all_cmd = app.add_subcommand(
-      "update-all", "批量更新当前主用户的全部 ai-user\n"
-                    "  逐个检查组别、挂载与复制文件，按需修复");
+      "update-all",
+      "批量更新当前主用户的全部 ai-user\n"
+      "  逐个检查组别、挂载与项目目录授权，按需修复（不写 AI home）");
 
   // init
   std::string init_shell = "bash";

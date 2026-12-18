@@ -247,9 +247,8 @@
 //               均有 .bash_profile，bash 从不读）。存量收敛仍走配置驱动：
 //               mount_watch 剪枝配置外 home 根级镜像 + am update 负责深层)
 
-#define AI_MIRROR_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
-#define AI_MIRROR_VERSION_MINOR @PROJECT_VERSION_MINOR@
-#define AI_MIRROR_VERSION_PATCH @PROJECT_VERSION_PATCH@
-#define AI_MIRROR_VERSION "@PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@"
+// 构建戳：install.sh 读取本宏校验「构建产物对应当前 HEAD」。
+// 版本号宏（MAJOR/MINOR/PATCH/VERSION/VERSION_FULL）随 2026-12-18 删除
+// `am --version` 一并移除——源码已无消费方，语义版本由 CMakeLists 的
+// project(VERSION ...) 与 install.sh get_version() 承载。
 #define AI_MIRROR_BUILD "@AI_MIRROR_BUILD@"
-#define AI_MIRROR_VERSION_FULL "@PROJECT_VERSION@ (build: @AI_MIRROR_BUILD@)"

@@ -616,34 +616,27 @@ phase_install() {
 
 	local _install_verified=false
 	local _src_chk _dst_chk _attempt
-	for _attempt in 1 2 3; do
-		_src_chk=$(md5sum "${BUILD_DIR}/bin/${WRAPPER_NAME}" 2>/dev/null | cut -d' ' -f1)
-		sudo rm -f "${PREFIX}/bin/${WRAPPER_NAME}" 2>/dev/null
-		sleep 1
-		sudo cp "${BUILD_DIR}/bin/${WRAPPER_NAME}" "${PREFIX}/bin/${WRAPPER_NAME}" 2>/dev/null
-		sudo chmod 0755 "${PREFIX}/bin/${WRAPPER_NAME}" 2>/dev/null
-		sync 2>/dev/null || true
-		_dst_chk=$(md5sum "${PREFIX}/bin/${WRAPPER_NAME}" 2>/dev/null | cut -d' ' -f1)
-		if [[ "$_src_chk" == "$_dst_chk" ]]; then
-			_install_verified=true
-			break
-		fi
-		sleep 1
-	done
-	if ! $_install_verified; then
-		ERROR_MSG="Failed to install wrapper to ${PREFIX}/bin/${WRAPPER_NAME}"
-		fail "安装失败 (${WRAPPER_NAME})"
-		return 1
-	fi
-
+	# 安装顺序（issue 1f953ce5）：版本化实体 → ai-mirror-bin 软链 → wrapper。
+	# 每步先写同目录临时文件再 mv -f 原子替换，窗口内不会出现「文件缺失」或
+	# 「文件半写」；wrapper 最后落位，升级期间旧 am 始终可完整执行。
 	local VERSIONED_BIN="${BIN_NAME}.${VERSION}"
-	_install_verified=false
 	for _attempt in 1 2 3; do
 		_src_chk=$(md5sum "${BUILD_DIR}/bin/${BIN_NAME}" 2>/dev/null | cut -d' ' -f1)
-		sudo rm -f "${PREFIX}/bin/${VERSIONED_BIN}" 2>/dev/null
-		sleep 1
-		sudo cp "${BUILD_DIR}/bin/${BIN_NAME}" "${PREFIX}/bin/${VERSIONED_BIN}" 2>/dev/null
-		sudo chmod 0755 "${PREFIX}/bin/${VERSIONED_BIN}" 2>/dev/null
+		if ! sudo install -m 0755 -o root -g root \
+			"${BUILD_DIR}/bin/${BIN_NAME}" \
+			"${PREFIX}/bin/.${VERSIONED_BIN}.tmp.$$" 2>&1 |
+			tee -a "$INSTALL_LOG" >/dev/null; then
+			sudo rm -f "${PREFIX}/bin/.${VERSIONED_BIN}.tmp.$$" 2>/dev/null
+			sleep 1
+			continue
+		fi
+		if ! sudo mv -f "${PREFIX}/bin/.${VERSIONED_BIN}.tmp.$$" \
+			"${PREFIX}/bin/${VERSIONED_BIN}" 2>&1 |
+			tee -a "$INSTALL_LOG" >/dev/null; then
+			sudo rm -f "${PREFIX}/bin/.${VERSIONED_BIN}.tmp.$$" 2>/dev/null
+			sleep 1
+			continue
+		fi
 		sync 2>/dev/null || true
 		_dst_chk=$(md5sum "${PREFIX}/bin/${VERSIONED_BIN}" 2>/dev/null | cut -d' ' -f1)
 		if [[ "$_src_chk" == "$_dst_chk" ]]; then
@@ -667,6 +660,39 @@ phase_install() {
 		return 1
 	fi
 	cd "${SCRIPT_DIR}"
+
+	# wrapper 最后落位（同目录临时文件 + 原子 rename）。
+	_install_verified=false
+	for _attempt in 1 2 3; do
+		_src_chk=$(md5sum "${BUILD_DIR}/bin/${WRAPPER_NAME}" 2>/dev/null | cut -d' ' -f1)
+		if ! sudo install -m 0755 -o root -g root \
+			"${BUILD_DIR}/bin/${WRAPPER_NAME}" \
+			"${PREFIX}/bin/.${WRAPPER_NAME}.tmp.$$" 2>&1 |
+			tee -a "$INSTALL_LOG" >/dev/null; then
+			sudo rm -f "${PREFIX}/bin/.${WRAPPER_NAME}.tmp.$$" 2>/dev/null
+			sleep 1
+			continue
+		fi
+		if ! sudo mv -f "${PREFIX}/bin/.${WRAPPER_NAME}.tmp.$$" \
+			"${PREFIX}/bin/${WRAPPER_NAME}" 2>&1 |
+			tee -a "$INSTALL_LOG" >/dev/null; then
+			sudo rm -f "${PREFIX}/bin/.${WRAPPER_NAME}.tmp.$$" 2>/dev/null
+			sleep 1
+			continue
+		fi
+		sync 2>/dev/null || true
+		_dst_chk=$(md5sum "${PREFIX}/bin/${WRAPPER_NAME}" 2>/dev/null | cut -d' ' -f1)
+		if [[ "$_src_chk" == "$_dst_chk" ]]; then
+			_install_verified=true
+			break
+		fi
+		sleep 1
+	done
+	if ! $_install_verified; then
+		ERROR_MSG="Failed to install wrapper to ${PREFIX}/bin/${WRAPPER_NAME}"
+		fail "安装失败 (${WRAPPER_NAME})"
+		return 1
+	fi
 
 	local installed_stamp installed_sha256
 	installed_stamp=$(artifact_build_stamp 2>/dev/null || true)

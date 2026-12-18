@@ -85,6 +85,10 @@ target_link_options(ai-mirror-bin PRIVATE
 # Wrapper binary (am) - auto sudo elevation
 add_executable(am src/am_wrapper.cpp)
 
+target_include_directories(am PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+
 target_compile_options(am PRIVATE
     -Wall -Wextra -Wpedantic -Werror
     -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2

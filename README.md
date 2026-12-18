@@ -105,7 +105,11 @@ sudo ./install.sh --clean
 - 当前用户必须属于 `ai-mirror` 组：`sudo usermod -aG ai-mirror $USER`
 - AI 用户不能执行任何命令（会被自动拦截）
 - 需要 sudo 的命令通过 `am` shell 函数自动处理（`eval "$(am init bash)"`）
-- **bash 用户**：在 `~/.bashrc` 中添加 `eval "$(am init bash)"` 即可自动加载 shell 集成
+- **bash 用户**：在 `~/.bashrc` 中添加组成员判定后再加载，非成员账号静默跳过：
+  ```bash
+  id -nG 2>/dev/null | tr ' ' '\n' | grep -qx ai-mirror \
+    && command -v am >/dev/null && eval "$(am init bash)"
+  ```
 
 ### Bash 自动补齐
 
@@ -195,7 +199,9 @@ am init
 1. 输出 shell 函数供 `eval` 加载（zoxide 模式）
 2. 函数内处理 `am cd` 本地 cd、sudo 包装、newgrp 提示
 
-> **安装方式**: 在 `~/.bashrc` 中添加 `eval "$(am init bash)"`，新终端/tmux 窗口自动生效。
+> **安装方式**: 在 `~/.bashrc` 中添加 `id -nG 2>/dev/null | tr ' ' '\n' | grep -qx
+> ai-mirror && command -v am >/dev/null && eval "$(am init bash)"`，新终端/tmux
+> 窗口自动生效。非 `ai-mirror` 组成员账号与安装窗口内静默跳过，不向登录 shell 输出。
 
 **适用场景**:
 - 新用户首次使用 ai-mirror

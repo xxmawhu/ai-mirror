@@ -18,6 +18,7 @@
 // <command> Wrapper detects command doesn't need sudo OR already root → exec
 // ai-mirror-bin
 
+#include "ai_mirror/cli/wrapper_bin_path.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -29,7 +30,22 @@
 #include <unistd.h>
 #include <vector>
 
-static const char *REAL_BIN = "/usr/local/bin/ai-mirror-bin";
+// 固定安装路径：sudoers 只放行这一条路径，特权分支必须用它。
+// 测试可通过 -DAM_REAL_BIN="..." 覆盖（仅编译期，不引入运行时可注入路径）。
+#ifndef AM_REAL_BIN
+#define AM_REAL_BIN "/usr/local/bin/ai-mirror-bin"
+#endif
+static const char *REAL_BIN = AM_REAL_BIN;
+
+// wrapper 自身路径（/proc/self/exe 指向真实文件，软链已被内核解析）。
+static std::filesystem::path self_path() {
+  std::error_code ec;
+  auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (ec) {
+    return {};
+  }
+  return p;
+}
 
 // Commands that need sudo (user management, mount, chown)
 // Note: 'cd' runs unprivileged — it only reads the local project index,
@@ -111,26 +127,26 @@ static bool is_ai_mirror_group_member() {
 }
 
 int main(int argc, char **argv) {
-  if (!std::filesystem::exists(REAL_BIN)) {
-    std::cerr << "error: ai-mirror binary not found: " << REAL_BIN << std::endl;
-    std::cerr << "  hint: run 'bash install.sh' from ai-mirror source"
-              << std::endl;
-    return 1;
+  // 实现二进制解析：优先 wrapper 同目录（安装/升级窗口内不依赖固定路径）。
+  // 缺失时静默退出（退出码 3）：本 wrapper 由登录 shell 的
+  // `eval "$(am init bash)"` 调用，缺依赖时写 stderr 会污染调用方日志
+  // （issue 1f953ce5 的 crontab 包装日志噪声）。
+  const std::string real_bin =
+      ai_mirror::cli::resolve_real_bin(self_path(), REAL_BIN);
+  if (real_bin.empty()) {
+    return 3;
   }
 
   // Gate: only ai-mirror group members may use the `am` CLI.
   // Main users (maxx) are in ai-mirror group.  AI users (imaxx_xxx) are not.
   // Exception: `init` is used in `.bashrc` (eval "$(am init bash)") and
   // must work for all users — it only outputs shell configuration.
+  // 组校验失败静默退出（退出码 4）：用户 2026-12-17 指令「权限不满足时不打印
+  // 提示信息」，且非成员账号的登录 shell 会无条件加载该 hook。
   std::string first_arg = (argc > 1) ? argv[1] : "";
   if (first_arg != "init") {
     if (!is_ai_mirror_group_member()) {
-      struct passwd *pw = getpwuid(getuid());
-      std::cerr << "error: '" << (pw ? pw->pw_name : "unknown")
-                << "' is not a member of the 'ai-mirror' group." << std::endl;
-      std::cerr << "  The 'am' CLI is for the main user only." << std::endl;
-      std::cerr << "  Fix: sudo usermod -aG ai-mirror $USER" << std::endl;
-      return 1;
+      return 4;
     }
   }
 
@@ -155,10 +171,7 @@ int main(int argc, char **argv) {
   if (want_sudo && !is_root) {
     // Non-root + needs sudo: check group membership
     if (!is_ai_mirror_group_member()) {
-      std::cerr << "error: you must be a member of the 'ai-mirror' group"
-                << std::endl;
-      std::cerr << "  fix: sudo usermod -aG ai-mirror $USER" << std::endl;
-      return 1;
+      return 4;
     }
     // Set SUDO_UID before exec sudo, since --preserve-env=HOME prevents
     // sudo from setting SUDO_UID automatically
@@ -167,6 +180,7 @@ int main(int argc, char **argv) {
     setenv("SUDO_UID", sudo_uid_str.c_str(), 1);
     new_argv.push_back(const_cast<char *>("sudo"));
     new_argv.push_back(const_cast<char *>("--preserve-env=HOME"));
+    // sudoers 只对固定路径放行 NOPASSWD，特权分支必须用 REAL_BIN。
     new_argv.push_back(const_cast<char *>(REAL_BIN));
     for (int i = 1; i < argc; i++) {
       new_argv.push_back(argv[i]);
@@ -177,13 +191,13 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // Root or no-sudo command: directly exec ai-mirror-bin
-  new_argv.push_back(const_cast<char *>(REAL_BIN));
+  // Root or no-sudo command: directly exec the resolved implementation binary
+  new_argv.push_back(const_cast<char *>(real_bin.c_str()));
   for (int i = 1; i < argc; i++) {
     new_argv.push_back(argv[i]);
   }
   new_argv.push_back(nullptr);
-  execv(REAL_BIN, new_argv.data());
+  execv(real_bin.c_str(), new_argv.data());
   std::cerr << "error: execv failed: " << strerror(errno) << std::endl;
   return 1;
 }

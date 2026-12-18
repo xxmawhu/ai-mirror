@@ -8,6 +8,12 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-18 (am wrapper 登录 shell 静默化：实现二进制解析优先
+//               wrapper 同目录（/proc/self/exe），缺失静默退出 3；组校验失败
+//               静默退出 4，登录 shell hook 不再污染调用方日志；install.sh
+//               安装顺序改为 实体 → 软链 → wrapper 且各步原子 rename；
+//               am init bash 安装说明改为组成员判定片段。issue 1f953ce5)
+//
 // Last updated: 2026-12-17 (新建用户路径同样只对本次创建的 home chown，
 //               既有 AI home 一律不改属主、仅 debug；上层权限全链路只读)
 //

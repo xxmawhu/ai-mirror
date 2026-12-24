@@ -114,6 +114,22 @@ inline bool runtime_uid_gid_resolvable(uid_t uid, gid_t gid) {
   return getpwuid(uid) != nullptr && getgrgid(gid) != nullptr;
 }
 
+/// 将用户名对应的 uid/gid 立即复制为数值。
+/// @param username 用户名
+/// @param uid 输出用户 uid
+/// @param gid 输出用户 gid
+/// @return 用户存在时为 true，否则为 false 且不改输出
+inline bool resolve_user_uid_gid(const std::string &username, uid_t &uid,
+                                 gid_t &gid) {
+  struct passwd *pw = getpwnam(username.c_str());
+  if (!pw) {
+    return false;
+  }
+  uid = pw->pw_uid;
+  gid = pw->pw_gid;
+  return true;
+}
+
 /// 从 mountinfo 文本解析挂载点路径键集合。
 /// @param in mountinfo 输入流
 /// @return 规范化挂载点键集合

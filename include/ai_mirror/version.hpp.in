@@ -8,6 +8,12 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-24 (am create 项目树 chown 根因修复：getpwnam 静态缓冲区
+//               被 protected_main_home_roots("") 的 get_home_dir 覆写成主用户，
+//               safe_chown_path/safe_chown_file 改用 resolve_user_uid_gid 数值快照；
+//               set_directory_group 同步快照 gid；新增 test_chown_guard 用例与一次性
+//               修复脚本 scripts/fix-project-tree-owner.sh)
+//
 // Last updated: 2026-12-18 (am wrapper 登录 shell 静默化：实现二进制解析优先
 //               wrapper 同目录（/proc/self/exe），缺失静默退出 3；组校验失败
 //               静默退出 4，登录 shell hook 不再污染调用方日志；install.sh

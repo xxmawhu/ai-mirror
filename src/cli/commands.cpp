@@ -1399,15 +1399,16 @@ int cmd_create(const std::string &project_path, bool verbose) {
 }
 
 static bool safe_chown_file(const fs::path &p, const std::string &owner) {
-  struct passwd *pw = getpwnam(owner.c_str());
-  if (!pw) {
+  uid_t owner_uid = 0;
+  gid_t owner_gid = 0;
+  if (!core::resolve_user_uid_gid(owner, owner_uid, owner_gid)) {
     utils::get_logger()->error("safe_chown_file: user '{}' not found", owner);
     return false;
   }
-  if (!core::runtime_uid_gid_resolvable(pw->pw_uid, pw->pw_gid)) {
+  if (!core::runtime_uid_gid_resolvable(owner_uid, owner_gid)) {
     utils::get_logger()->error(
         "safe_chown_file: unresolvable uid:gid {}:{} for '{}'; refusing",
-        pw->pw_uid, pw->pw_gid, owner);
+        owner_uid, owner_gid, owner);
     return false;
   }
   const auto protected_roots = core::protected_main_home_roots("");
@@ -1428,7 +1429,7 @@ static bool safe_chown_file(const fs::path &p, const std::string &owner) {
                                p.string(), strerror(errno));
     return false;
   }
-  int ret = fchown(fd, pw->pw_uid, pw->pw_gid);
+  int ret = fchown(fd, owner_uid, owner_gid);
   close(fd);
   if (ret != 0) {
     utils::get_logger()->error("safe_chown_file: fchown({}) failed: {}",
@@ -1679,15 +1680,18 @@ static bool chmod_recursive_fd(int dirfd, mode_t clear_bits,
 // directory is also opened with O_NOFOLLOW so the entry point itself cannot
 // be a symlink.  After ownership transfer, setuid/setgid bits are stripped.
 static bool safe_chown_path(const fs::path &p, const std::string &owner) {
-  struct passwd *pw = getpwnam(owner.c_str());
-  if (!pw) {
+  // 必须先做 uid/gid 数值快照：后续 protected_main_home_roots("") 会调用
+  // getpwnam(main_user)，覆写 getpwnam 静态缓冲区（根因见 2026-12-24 案例）。
+  uid_t owner_uid = 0;
+  gid_t owner_gid = 0;
+  if (!core::resolve_user_uid_gid(owner, owner_uid, owner_gid)) {
     utils::get_logger()->error("safe_chown_path: user '{}' not found", owner);
     return false;
   }
-  if (!core::runtime_uid_gid_resolvable(pw->pw_uid, pw->pw_gid)) {
+  if (!core::runtime_uid_gid_resolvable(owner_uid, owner_gid)) {
     utils::get_logger()->error(
         "safe_chown_path: unresolvable uid:gid {}:{} for '{}'; refusing",
-        pw->pw_uid, pw->pw_gid, owner);
+        owner_uid, owner_gid, owner);
     return false;
   }
   const auto protected_roots = core::protected_main_home_roots("");
@@ -1708,21 +1712,21 @@ static bool safe_chown_path(const fs::path &p, const std::string &owner) {
   int rootfd = open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   if (rootfd < 0) {
     if (errno == ENOTDIR || errno == ELOOP) {
-      return safe_chown_single(p, pw->pw_uid, pw->pw_gid);
+      return safe_chown_single(p, owner_uid, owner_gid);
     }
     utils::get_logger()->error("safe_chown_path: open({}) failed: {}",
                                p.string(), strerror(errno));
     return false;
   }
 
-  if (!chown_recursive_fd(rootfd, pw->pw_uid, pw->pw_gid, canon_root,
+  if (!chown_recursive_fd(rootfd, owner_uid, owner_gid, canon_root,
                           mount_points)) {
     return false;
   }
 
   int topfd = open(p.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   if (topfd >= 0) {
-    if (fchown(topfd, pw->pw_uid, pw->pw_gid) != 0) {
+    if (fchown(topfd, owner_uid, owner_gid) != 0) {
       utils::get_logger()->error("safe_chown_path: fchown root {} failed: {}",
                                  p.string(), strerror(errno));
       close(topfd);

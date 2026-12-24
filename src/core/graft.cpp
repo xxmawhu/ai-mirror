@@ -732,13 +732,16 @@ bool Graft::set_directory_group(const fs::path &path,
         "set_directory_group: user '{}' not found; refusing fchown", groupname);
     return false;
   }
-  if (!runtime_uid_gid_resolvable(pw->pw_uid, gr->gr_gid)) {
+  // 立即快照数值：runtime_uid_gid_resolvable 内部 getpwuid/getgrgid 可能复用
+  // getpwnam/getgrnam 静态缓冲区（2026-12-24 事故根因）。
+  const uid_t owner_uid = pw->pw_uid;
+  const gid_t group_gid = gr->gr_gid;
+  if (!runtime_uid_gid_resolvable(owner_uid, group_gid)) {
     utils::get_logger()->error(
         "set_directory_group: unresolvable uid:gid {}:{} for '{}'; refusing",
-        pw->pw_uid, gr->gr_gid, groupname);
+        owner_uid, group_gid, groupname);
     return false;
   }
-  uid_t owner_uid = pw->pw_uid;
 
   utils::unique_fd ufd(
       ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
@@ -753,7 +756,7 @@ bool Graft::set_directory_group(const fs::path &path,
       ufd.reset(::open(path.c_str(), O_RDONLY | O_NOFOLLOW));
       if (!ufd) {
         if (errno == ELOOP) {
-          if (lchown(path.c_str(), owner_uid, gr->gr_gid) != 0) {
+          if (lchown(path.c_str(), owner_uid, group_gid) != 0) {
             utils::get_logger()->error(
                 "set_directory_group: lchown failed for {}: {}", path.string(),
                 strerror(errno));
@@ -773,7 +776,7 @@ bool Graft::set_directory_group(const fs::path &path,
     }
   }
 
-  int ret = fchown(ufd.get(), owner_uid, gr->gr_gid);
+  int ret = fchown(ufd.get(), owner_uid, group_gid);
   ufd.reset();
   if (ret != 0) {
     utils::get_logger()->error("set_directory_group: fchown failed for {}: {}",

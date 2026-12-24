@@ -8,6 +8,12 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-24 (am rm 告警消除：cmd_rm Step 3 已删除用户及主组，
+//               Step 4 revoke_write_access 仍调用 gpasswd -d 导致
+//               "group ... does not exist in /etc/group" 误报 warning；
+//               改为组/用户不存在时按幂等跳过（debug），不再执行 gpasswd；
+//               新增 test_revoke_write_access 回归测试)
+//
 // Last updated: 2026-12-24 (am create 项目树 chown 根因修复：getpwnam 静态缓冲区
 //               被 protected_main_home_roots("") 的 get_home_dir 覆写成主用户，
 //               safe_chown_path/safe_chown_file 改用 resolve_user_uid_gid 数值快照；

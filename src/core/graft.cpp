@@ -1041,22 +1041,40 @@ bool Graft::revoke_write_access(const fs::path &path,
     ufd.reset();
   }
 
-  auto gpasswd_result = utils::exec_safe({"gpasswd", "-d", username, username});
-  if (gpasswd_result.exit_code != 0) {
-    utils::get_logger()->warn(
-        "gpasswd -d failed (user may not be in group): {}",
-        gpasswd_result.stderr_output);
-  }
-
-  // Safety check: only delete group if it has no other members.  An attacker
-  // could add themselves or another user to the ai-user's group before revoke,
-  // causing groupdel to fail or remove a legitimate group used by others.
-  // This prevents accidental DoS on shared groups.
+  // User/group cleanup must be idempotent.  cmd_rm removes the Linux user and
+  // its primary group in Step 3 before calling revoke_write_access() in Step 4,
+  // so the group is normally already gone here.  Running gpasswd -d against a
+  // deleted group fails with "group ... does not exist in /etc/group" and used
+  // to emit a misleading warning even though the desired end state (no group
+  // membership, no write access) was already reached.
+  const bool user_exists = (getpwnam(username.c_str()) != nullptr);
   struct group *gr = getgrnam(username.c_str());
   if (!gr) {
-    utils::get_logger()->info("Group '{}' does not exist, skipping groupdel",
-                              username);
+    utils::get_logger()->debug(
+        "Group '{}' already removed; skipping group membership cleanup",
+        username);
   } else {
+    if (user_exists) {
+      auto gpasswd_result =
+          utils::exec_safe({"gpasswd", "-d", username, username});
+      if (gpasswd_result.exit_code != 0) {
+        // [log-review] warn:降级自error——组仍存在但用户已不在成员列表属幂等
+        // 预期场景，项目权限已撤销；保留 warning 以暴露未清理的组成员状态，
+        // 下次 am rm 或人工可重试
+        utils::get_logger()->warn(
+            "gpasswd -d did not remove '{}' from group '{}' (exit={}): {}",
+            username, username, gpasswd_result.exit_code,
+            gpasswd_result.stderr_output);
+      }
+    } else {
+      utils::get_logger()->debug(
+          "User '{}' already removed; skipping gpasswd -d", username);
+    }
+
+    // Safety check: only delete group if it has no other members.  An attacker
+    // could add themselves or another user to the ai-user's group before
+    // revoke, causing groupdel to fail or remove a legitimate group used by
+    // others.  This prevents accidental DoS on shared groups.
     bool has_others = false;
     for (char **mem = gr->gr_mem; *mem != nullptr; ++mem) {
       if (std::string(*mem) != username) {

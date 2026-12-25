@@ -8,6 +8,13 @@
 // - BUILD updated with each commit (git short hash or build number)
 // - Commit hook checks if version.hpp.in changed since last commit
 //
+// Last updated: 2026-12-25 (am cd 移除 SSH 连接复用：固定 ControlPath 在共享
+//               home 上残留/失联 master 时 OpenSSH 报 muxclient master hello
+//               exchange failed 与 ControlSocket already exists，阻塞
+//               ConnectTimeout 并静默降级；并发首连也触发 EEXIST。shell 与
+//               直接 exec 路径均去掉 ControlMaster/ControlPath/ControlPersist，
+//               _am_control_path 字段移除；新增回归断言)
+//
 // Last updated: 2026-12-24 (am rm 告警消除：cmd_rm Step 3 已删除用户及主组，
 //               Step 4 revoke_write_access 仍调用 gpasswd -d 导致
 //               "group ... does not exist in /etc/group" 误报 warning；
